@@ -53,7 +53,7 @@ const dur = ms => {
 let view = null;
 try { view = JSON.parse(localStorage.getItem('view')); } catch { /* vue par défaut */ }
 const map = L.map('map', {
-  zoomControl: false, maxZoom: 21, zoomSnap: 0.25,
+  zoomControl: false, attributionControl: false, maxZoom: 21, zoomSnap: 0.25,
   rotate: true, bearing: 0, rotateControl: false, touchRotate: false, shiftKeyRotate: false
 });
 let HOME = null; // limites de mon boisé, lues dans le fichier importé
@@ -94,7 +94,6 @@ for (const [k, g] of Object.entries(layerSwitch)) if (localStorage.getItem('couc
 const isOn = k => map.hasLayer(layerSwitch[k]);
 L.control.layers({ 'Satellite': sat, 'Carte': plan }, { 'Lignes de cadastre': layerSwitch.cadastre, 'Numéros de lots': layerSwitch.numeros }, { position: 'topright' }).addTo(map);
 L.control.scale({ imperial: false, position: 'topright' }).addTo(map);
-map.attributionControl.setPrefix('').addAttribution('Cadastre © Gouvernement du Québec');
 
 /* ---------- Lots du cadastre ---------- */
 const LOTS_URL = 'https://geo.environnement.gouv.qc.ca/donnees/rest/services/Reference/Cadastre_allege/MapServer/0/query';
