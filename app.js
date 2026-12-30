@@ -104,6 +104,7 @@ map.getPane('lots').style.pointerEvents = 'none';
 const lotCanvas = L.canvas({ pane: 'lots', padding: 0.3 });
 const labelLayer = L.layerGroup().addTo(map);
 // Mes lots viennent d'un fichier importé et restent sur le téléphone, jamais dans le code.
+let MERGED = {}; // nom du contour -> numéros des lots réunis
 let SHAPES = {}; // lots affichés en partie seulement : tracé fourni par le fichier
 let MY_LOTS = new Set(), ACCESS = new Set(); // boisé, et lots voisins où se trouvent les entrées
 const myLayer = L.layerGroup().addTo(map);
@@ -175,7 +176,7 @@ async function preloadHome() {
   homeShown ? goHome() : limitZoom();
 }
 function useMyLots(m) {
-  MY_LOTS = new Set(m.ids); ACCESS = new Set(m.access || []); SHAPES = m.shapes || {}; HOME = m.bounds;
+  MY_LOTS = new Set(m.ids); ACCESS = new Set(m.access || []); SHAPES = m.shapes || {}; MERGED = m.merged || {}; HOME = m.bounds;
   for (const l of [labelLayer, myLayer]) l.clearLayers();
   lots.clear(); cells.clear();
   addLots(Object.entries(SHAPES).map(([id, coordinates]) => ({ properties: { NO_LOT: id }, geometry: { type: 'MultiPolygon', coordinates } })));
@@ -411,13 +412,15 @@ $('noteBtn').onclick = () => {
 
 /* ---------- Toucher la carte : numéro de lot ---------- */
 let spot = null;
+const lotName = id => MERGED[id] ? id : MY_LOTS.has(id) ? 'Mon lot ' + id : (SHAPES[id] ? 'Accès, partie du lot ' : 'Accès, lot ') + id;
 function hidePlace() { $('place').hidden = true; spot?.remove(); spot = null; }
 map.on('click', e => {
   hidePlace();
   const l = lotAt(e.latlng), a = l && lotArea(l);
   spot = L.circleMarker(e.latlng, { radius: 6, color: '#fff', weight: 2, fillColor: '#24583a', fillOpacity: 1, interactive: false }).addTo(map);
-  $('placeText').textContent = l ? `${MY_LOTS.has(l.id) ? 'Mon lot' : ACCESS.has(l.id) ? SHAPES[l.id] ? 'Accès, partie du lot' : 'Accès, lot' : 'Lot'} ${l.id} · environ ${a >= 10000 ? (a / 10000).toFixed(2).replace('.', ',') + ' ha' : Math.round(a) + ' m²'}` : 'Point choisi';
-  $('placeNote').onclick = () => newNote(e.latlng, l ? `Lot ${l.id}` : 'Au point choisi');
+  const size = l && (a >= 10000 ? (a / 10000).toFixed(2).replace('.', ',') + ' ha' : Math.round(a) + ' m²');
+  $('placeText').textContent = !l ? 'Point choisi' : `${lotName(l.id)} · environ ${size}` + (MERGED[l.id] ? ` · lots ${MERGED[l.id].join(' et ').replace(/(\d) (?=\d)/g, '$1\u00a0')}` : '');
+  $('placeNote').onclick = () => newNote(e.latlng, l ? lotName(l.id) : 'Au point choisi');
   $('place').hidden = false;
 });
 $('placeClose').onclick = hidePlace;
@@ -478,7 +481,7 @@ async function share(text, name, type) {
   const a = document.createElement('a'); a.href = URL.createObjectURL(f); a.download = name; a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 10000);
 }
-$('bkOut').onclick = () => share(JSON.stringify({ app: 'boise-mercier', v: 1, trails: [...trails.values()].map(x => x.t), notes: [...notes.values()].map(x => x.n), types: myTypes, myLots: HOME ? { ids: [...MY_LOTS], access: [...ACCESS], shapes: SHAPES, bounds: HOME } : undefined }), `boise-mercier-${new Date().toLocaleDateString('fr-CA')}.json`, 'application/json');
+$('bkOut').onclick = () => share(JSON.stringify({ app: 'boise-mercier', v: 1, trails: [...trails.values()].map(x => x.t), notes: [...notes.values()].map(x => x.n), types: myTypes, myLots: HOME ? { ids: [...MY_LOTS], access: [...ACCESS], shapes: SHAPES, merged: MERGED, bounds: HOME } : undefined }), `boise-mercier-${new Date().toLocaleDateString('fr-CA')}.json`, 'application/json');
 $('bkIn').onclick = () => $('bkFile').click();
 $('bkFile').onchange = async e => {
   const file = e.target.files[0]; e.target.value = '';
@@ -492,7 +495,8 @@ $('bkFile').onchange = async e => {
     for (const t of j.types) if (!myTypes.some(m => m[1] === t[1])) myTypes.push(t);
     await put('kv', myTypes, 'types');
     if (j.myLots) { await put('kv', j.myLots, 'myLots'); useMyLots(j.myLots); setFollow(false); goHome(); refreshLots(); preloadHome(); }
-    say(`Importé : ${j.trails.length} sentier(s), ${j.notes.length} note(s)${j.myLots ? `, ${j.myLots.ids.length} lots du boisé, ${(j.myLots.access || []).length} lots d’accès` : ''}.`);
+    const n = ids => ids.reduce((s, i) => s + (MERGED[i]?.length || 1), 0);
+    say(`Importé : ${j.trails.length} sentier(s), ${j.notes.length} note(s)${j.myLots ? `, ${n([...MY_LOTS])} lots du boisé, ${n([...ACCESS])} lots d’accès` : ''}.`);
   } catch { say('Ce fichier n’est pas une copie valide de l’app.'); }
 };
 
