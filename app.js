@@ -104,6 +104,7 @@ map.getPane('lots').style.pointerEvents = 'none';
 const lotCanvas = L.canvas({ pane: 'lots', padding: 0.3 });
 const labelLayer = L.layerGroup().addTo(map);
 // Mes lots viennent d'un fichier importé et restent sur le téléphone, jamais dans le code.
+let SHAPES = {}; // lots affichés en partie seulement : tracé fourni par le fichier
 let MY_LOTS = new Set(), ACCESS = new Set(); // boisé, et lots voisins où se trouvent les entrées
 const myLayer = L.layerGroup().addTo(map);
 const lots = new Map(), cells = new Map();
@@ -174,9 +175,11 @@ async function preloadHome() {
   homeShown ? goHome() : limitZoom();
 }
 function useMyLots(m) {
-  MY_LOTS = new Set(m.ids); ACCESS = new Set(m.access || []); HOME = m.bounds;
+  MY_LOTS = new Set(m.ids); ACCESS = new Set(m.access || []); SHAPES = m.shapes || {}; HOME = m.bounds;
   for (const l of [labelLayer, myLayer]) l.clearLayers();
-  lots.clear(); cells.clear(); turn();
+  lots.clear(); cells.clear();
+  addLots(Object.entries(SHAPES).map(([id, coordinates]) => ({ properties: { NO_LOT: id }, geometry: { type: 'MultiPolygon', coordinates } })));
+  turn();
 }
 function ringArea(r) { // m², signé
   const k = Math.PI / 180 * 6371008.8, c = Math.cos(r[0][1] * Math.PI / 180);
@@ -413,7 +416,7 @@ map.on('click', e => {
   hidePlace();
   const l = lotAt(e.latlng), a = l && lotArea(l);
   spot = L.circleMarker(e.latlng, { radius: 6, color: '#fff', weight: 2, fillColor: '#24583a', fillOpacity: 1, interactive: false }).addTo(map);
-  $('placeText').textContent = l ? `${MY_LOTS.has(l.id) ? 'Mon lot' : ACCESS.has(l.id) ? 'Accès, lot' : 'Lot'} ${l.id} · environ ${a >= 10000 ? (a / 10000).toFixed(2).replace('.', ',') + ' ha' : Math.round(a) + ' m²'}` : 'Point choisi';
+  $('placeText').textContent = l ? `${MY_LOTS.has(l.id) ? 'Mon lot' : ACCESS.has(l.id) ? SHAPES[l.id] ? 'Accès, partie du lot' : 'Accès, lot' : 'Lot'} ${l.id} · environ ${a >= 10000 ? (a / 10000).toFixed(2).replace('.', ',') + ' ha' : Math.round(a) + ' m²'}` : 'Point choisi';
   $('placeNote').onclick = () => newNote(e.latlng, l ? `Lot ${l.id}` : 'Au point choisi');
   $('place').hidden = false;
 });
@@ -475,7 +478,7 @@ async function share(text, name, type) {
   const a = document.createElement('a'); a.href = URL.createObjectURL(f); a.download = name; a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 10000);
 }
-$('bkOut').onclick = () => share(JSON.stringify({ app: 'boise-mercier', v: 1, trails: [...trails.values()].map(x => x.t), notes: [...notes.values()].map(x => x.n), types: myTypes, myLots: HOME ? { ids: [...MY_LOTS], access: [...ACCESS], bounds: HOME } : undefined }), `boise-mercier-${new Date().toLocaleDateString('fr-CA')}.json`, 'application/json');
+$('bkOut').onclick = () => share(JSON.stringify({ app: 'boise-mercier', v: 1, trails: [...trails.values()].map(x => x.t), notes: [...notes.values()].map(x => x.n), types: myTypes, myLots: HOME ? { ids: [...MY_LOTS], access: [...ACCESS], shapes: SHAPES, bounds: HOME } : undefined }), `boise-mercier-${new Date().toLocaleDateString('fr-CA')}.json`, 'application/json');
 $('bkIn').onclick = () => $('bkFile').click();
 $('bkFile').onchange = async e => {
   const file = e.target.files[0]; e.target.value = '';
