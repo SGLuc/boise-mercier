@@ -43,7 +43,11 @@ function armDelete(btn, action) {
   };
 }
 const when = t => new Date(t).toLocaleString('fr-CA', { dateStyle: 'medium', timeStyle: 'short' });
-const km = m => m < 1000 ? Math.round(m) + ' m' : (m / 1000).toFixed(2).replace('.', ',') + ' km';
+const km = m => (m / 1000).toFixed(2).replace('.', ',') + ' km';
+const spent = ms => {
+  const m = Math.round(ms / 60000);
+  return m < 1 ? 'moins d’une minute' : m < 60 ? m + ' min' : `${Math.floor(m / 60)} h ${String(m % 60).padStart(2, '0')}`;
+};
 const dur = ms => {
   const s = Math.max(0, Math.floor(ms / 1000)), h = Math.floor(s / 3600), p = n => String(n).padStart(2, '0');
   return (h ? h + ':' + p(Math.floor(s / 60) % 60) : Math.floor(s / 60)) + ':' + p(s % 60);
@@ -230,7 +234,7 @@ function onFix(g) {
   }
   halo.setLatLng(pos).setRadius(pos.acc); dot.setLatLng(pos).bringToFront();
   if (follow) map.setView(pos, first ? Math.max(map.getZoom(), 17) : map.getZoom());
-  if (rec) track();
+  if (rec) { track(); checkExit(); }
 }
 $('locBtn').onclick = () => {
   setFollow(true);
@@ -271,7 +275,13 @@ function showStats() {
   if (!rec) return;
   const weak = !pos ? 'En attente du GPS' : pos.acc > MAX_ACC ? `Signal faible (±${Math.round(pos.acc)} m), tracé en attente` : `Précision ±${Math.round(pos.acc)} m`;
   const small = document.createElement('small'); small.textContent = weak;
-  $('stats').replaceChildren(`${km(length(rec.segs))} · ${dur(Date.now() - rec.start)}`, small);
+  const cell = (value, name) => {
+    const d = document.createElement('div'), b = document.createElement('b'), s = document.createElement('span');
+    b.textContent = value; s.textContent = name; d.append(b, s); return d;
+  };
+  const nums = document.createElement('div'); nums.className = 'nums';
+  nums.append(cell(km(length(rec.segs)), 'parcourus'), cell(dur(Date.now() - rec.start), 'de marche'));
+  $('stats').replaceChildren(nums, small);
 }
 setInterval(showStats, 1000);
 async function keepAwake() {
@@ -286,7 +296,9 @@ function beginRec(r) {
   setFollow(true); startGps(); keepAwake(); showStats();
 }
 $('recBtn').onclick = async () => {
+  resetExit();
   if (!rec) {
+    unlockAudio();
     const r = { id: crypto.randomUUID(), start: Date.now(), segs: [] };
     beginRec(r);
     put('kv', r, 'rec').catch(saveFail);
@@ -303,6 +315,61 @@ $('recBtn').onclick = async () => {
   addTrail(t); openTrail(t);
 };
 
+/* ---------- Alerte de sortie des lots ---------- */
+const EXIT_MIN = 10; // mètres hors des lots avant d'alerter, ou plus si le GPS est moins précis
+let zone = localStorage.getItem('alerte') === 'vert' ? 'vert' : 'tout'; // vert seulement, ou vert et bleu
+const zoneIds = () => zone === 'vert' ? [...MY_LOTS] : [...MY_LOTS, ...ACCESS];
+let wasIn = false, isOut = false, outFixes = 0, audio = null;
+function edgeDistance(p, ids) { // distance en mètres jusqu'au lot le plus proche
+  const kx = Math.cos(p.lat * Math.PI / 180) * 111320, ky = 111195;
+  let best = Infinity;
+  for (const id of ids) for (const poly of lots.get(id).polys) for (const ring of poly)
+    for (let i = 1; i < ring.length; i++) {
+      const ax = (ring[i - 1][0] - p.lng) * kx, ay = (ring[i - 1][1] - p.lat) * ky, dx = (ring[i][0] - p.lng) * kx - ax, dy = (ring[i][1] - p.lat) * ky - ay;
+      const t = Math.max(0, Math.min(1, -(ax * dx + ay * dy) / (dx * dx + dy * dy || 1)));
+      best = Math.min(best, Math.hypot(ax + t * dx, ay + t * dy));
+    }
+  return best;
+}
+function unlockAudio() {
+  try { audio ||= new (window.AudioContext || window.webkitAudioContext)(); audio.resume(); } catch { audio = null; }
+}
+document.addEventListener('click', () => { if (rec) unlockAudio(); }, true);
+function beep() {
+  if (!audio) return;
+  audio.resume();
+  for (let i = 0; i < 3; i++) {
+    const o = audio.createOscillator(), g = audio.createGain(), t = audio.currentTime + i * .35;
+    o.frequency.value = 880; g.gain.setValueAtTime(.5, t); g.gain.exponentialRampToValueAtTime(.001, t + .28);
+    o.connect(g).connect(audio.destination); o.start(t); o.stop(t + .3);
+  }
+}
+function resetExit() { wasIn = isOut = false; outFixes = 0; $('exit').hidden = true; }
+function checkExit() {
+  const ids = zoneIds();
+  // Sans tous les lots en mémoire, ou avec un GPS trop flou, l'alerte serait fausse.
+  if (!ids.length || !ids.every(i => lots.has(i)) || pos.acc > MAX_ACC) return;
+  if (ids.some(i => inLot(pos, lots.get(i)))) {
+    if (isOut) say(zone === 'vert' ? 'De retour dans ton boisé.' : 'De retour dans tes lots.');
+    wasIn = true; isOut = false; outFixes = 0; $('exit').hidden = true;
+    return;
+  }
+  if (!wasIn) return;
+  const d = edgeDistance(pos, ids);
+  if (!isOut) {
+    outFixes = d > Math.max(EXIT_MIN, pos.acc) ? outFixes + 1 : 0;
+    if (outFixes < 2) return;
+    isOut = true; beep(); navigator.vibrate?.([300, 150, 300]);
+  }
+  $('exit').textContent = `${zone === 'vert' ? 'Tu es sorti de ton boisé' : 'Tu es sorti de tes lots'}, à ${Math.round(d)} m de la limite`;
+  $('exit').hidden = false;
+}
+
+for (const b of document.querySelectorAll('[name=zone]')) {
+  b.checked = b.value === zone;
+  b.onchange = () => { zone = b.value; localStorage.setItem('alerte', zone); resetExit(); if (rec && pos) checkExit(); };
+}
+
 /* ---------- Sentiers ---------- */
 const trails = new Map();
 function addTrail(t) {
@@ -314,7 +381,7 @@ function addTrail(t) {
 function openTrail(t) {
   $('listDlg').close(); $('calDlg').close();
   $('trailName').value = t.name;
-  $('trailInfo').textContent = `${km(length(t.segs))} · ${dur(t.end - t.start)} · ${when(t.start)}`;
+  $('trailInfo').textContent = `${km(length(t.segs))} · ${spent(t.end - t.start)} · ${when(t.start)}`;
   $('trailForm').onsubmit = async e => {
     e.preventDefault(); t.name = $('trailName').value.trim() || t.name;
     await put('trails', t).catch(saveFail); $('trailDlg').close();
@@ -406,7 +473,7 @@ function item(icon, title, sub, onclick) {
   i.className = 'ic'; i.textContent = icon; t.textContent = title; s.textContent = sub; d.append(t, s); b.append(i, d); b.onclick = onclick;
   return b;
 }
-const trailItem = ({ t, line }) => item('🥾', t.name, `${km(length(t.segs))} · ${dur(t.end - t.start)}`, () => { setFollow(false); map.fitBounds(line.getBounds(), { padding: [50, 90], maxZoom: 18 }); openTrail(t); });
+const trailItem = ({ t, line }) => item('🥾', t.name, `${km(length(t.segs))} · ${spent(t.end - t.start)}`, () => { setFollow(false); map.fitBounds(line.getBounds(), { padding: [50, 90], maxZoom: 18 }); openTrail(t); });
 const noteItem = ({ n }) => item(n.icon, n.type + (n.done ? ' (réglé)' : ''), n.text || when(n.t), () => { setFollow(false); map.setView([n.lat, n.lng], 18); openNote(n); });
 const empty = text => Object.assign(document.createElement('p'), { textContent: text });
 $('listBtn').onclick = () => {

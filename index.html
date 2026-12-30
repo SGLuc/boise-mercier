@@ -29,6 +29,7 @@
 <img id="splash" src="splash.jpg" alt=""><div id="map"></div>
 <div class="top">
   <div id="stats" role="status" hidden></div>
+  <div id="exit" role="alert" hidden></div>
   <div id="msg" role="status" hidden></div>
   <div id="place" hidden><span id="placeText"></span><button id="placeNote">Note ici</button><button id="placeClose">Fermer</button></div>
 </div>
@@ -69,6 +70,10 @@
   <h2 id="listTitle">Mes sentiers et notes</h2>
   <h3>Sentiers</h3><div class="items" id="trailList"></div>
   <h3>Notes</h3><div class="items" id="noteList"></div>
+  <fieldset class="zone"><legend>Alerte quand je sors du</legend>
+    <label><input type="radio" name="zone" value="vert"><span>Vert seulement</span></label>
+    <label><input type="radio" name="zone" value="tout"><span>Vert et bleu</span></label>
+  </fieldset>
   <h3>Copie de sécurité</h3><p>Tout est gardé seulement sur ce téléphone. Exporte une copie de temps en temps. Importer sert aussi à ajouter ton fichier de lots.</p>
   <div class="row"><button id="bkOut">Exporter</button><button id="bkIn">Importer</button></div>
   <input type="file" id="bkFile" accept=".json,application/json" hidden>

@@ -59,3 +59,14 @@ input,textarea{width:100%;font-size:16px;font-weight:400;border:1px solid #aab3a
 .leaflet-control-layers label{display:block;font-size:16px;font-weight:400;padding:7px 0}
 .leaflet-control-layers input{width:20px;height:20px;padding:0;margin-right:8px;vertical-align:middle}
 .leaflet-top.leaflet-right{z-index:1100}
+.nums{display:flex;gap:22px}
+.nums b{display:block;font-size:24px;line-height:1.15}
+.nums span{font-size:13px;font-weight:400;color:var(--mut)}
+.top>#exit{background:var(--red);color:#fff;font-weight:700;font-size:17px}
+.zone{border:0;margin:6px 0 0;padding:0;display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.zone legend{font-size:16px;font-weight:700;padding:0 0 8px}
+.zone label{position:relative;display:block;font-size:16px}
+.zone input{position:absolute;inset:0;opacity:0;margin:0;height:100%;cursor:pointer}
+.zone span{display:grid;place-items:center;min-height:48px;border:2px solid var(--line);border-radius:12px;background:#fff}
+.zone input:checked+span{border-color:var(--green);background:#e6efe4}
+.zone input:focus-visible+span{outline:3px solid #e8a33d;outline-offset:2px}
