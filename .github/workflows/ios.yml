@@ -1,0 +1,35 @@
+name: App iPhone
+on:
+  push: { branches: [ios-app], paths: ["ios/**", "app.js", "index.html", "style.css", ".github/workflows/ios.yml"] }
+  workflow_dispatch:
+permissions: { contents: read }
+concurrency: { group: ios, cancel-in-progress: true }
+jobs:
+  ipa:
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tests de l'alerte
+        run: swiftc ios/Sources/GeoFence.swift ios/Tests/main.swift -o /tmp/tests && /tmp/tests
+      - name: Projet
+        run: brew install xcodegen && bash ios/build-web.sh && cd ios && xcodegen
+      - name: App non signée
+        run: |
+          cd ios && xcodebuild -project BoiseMercier.xcodeproj -scheme BoiseMercier -configuration Release -sdk iphoneos -derivedDataPath build CODE_SIGNING_ALLOWED=NO -quiet
+          mkdir -p build/Payload && cp -R build/Build/Products/Release-iphoneos/BoiseMercier.app build/Payload/
+          cd build && zip -qry BoiseMercier.ipa Payload && ls -l BoiseMercier.ipa
+      - uses: actions/upload-artifact@v4
+        with: { name: ipa, path: ios/build/BoiseMercier.ipa, if-no-files-found: error }
+  simulateur:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Projet
+        run: brew install xcodegen && bash ios/build-web.sh && cd ios && xcodegen
+      - name: Marche simulée, app en arrière-plan
+        run: bash ios/Tests/simulateur.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: simulateur, path: ios/build/test, if-no-files-found: warn }

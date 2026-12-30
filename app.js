@@ -1,5 +1,9 @@
 'use strict';
 const $ = id => document.getElementById(id);
+// Présent seulement dans l'app iPhone : le GPS et l'alerte y continuent écran verrouillé.
+const native = window.webkit?.messageHandlers?.native;
+const call = (cmd, data = {}) => native.postMessage({ cmd, ...data }).catch(() => null);
+const uid = () => crypto.randomUUID?.() || Date.now().toString(36) + Math.random().toString(36).slice(2);
 
 /* ---------- Stockage local (IndexedDB) ---------- */
 const dbReady = new Promise((ok, no) => {
@@ -90,8 +94,8 @@ map.on('resize', limitZoom);
 map.on('dragstart zoomstart', () => { homeShown = false; });
 map.setView(view?.c || [45.4, -73.7], view?.z || 10);
 const tiles = (url, attribution, maxNativeZoom) => L.tileLayer(url, { attribution, maxNativeZoom, maxZoom: 21, crossOrigin: 'anonymous' });
-const sat = tiles('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', 'Imagerie © Esri, Maxar, Earthstar Geographics', 18).addTo(map);
-const plan = tiles('https://tile.openstreetmap.org/{z}/{x}/{y}.png', '© OpenStreetMap', 19);
+const sat = tiles(native ? 'app://boise/tile/sat/{z}/{y}/{x}' : 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', 'Imagerie © Esri, Maxar, Earthstar Geographics', 18).addTo(map);
+const plan = tiles(native ? 'app://boise/tile/plan/{z}/{x}/{y}' : 'https://tile.openstreetmap.org/{z}/{x}/{y}.png', '© OpenStreetMap', 19);
 // Couches indépendantes : chaque groupe vide sert d'interrupteur dans le menu des couches.
 const layerSwitch = { cadastre: L.layerGroup() };
 for (const [k, g] of Object.entries(layerSwitch)) if (localStorage.getItem('couche-' + k) !== '0') g.addTo(map);
@@ -173,6 +177,7 @@ async function preloadHome() {
   const [x0, y0] = cellOf({ lat: HOME[1][0], lng: HOME[0][1] }), [x1, y1] = cellOf({ lat: HOME[0][0], lng: HOME[1][1] });
   for (let x = x0 - 1; x <= x1 + 1; x++) await Promise.all(Array.from({ length: y1 - y0 + 3 }, (_, i) => loadCell(x, y0 - 1 + i)));
   homeShown ? goHome() : limitZoom();
+  sendZones();
 }
 function useMyLots(m) {
   MY_LOTS = new Set(m.ids); ACCESS = new Set(m.access || []); SHAPES = m.shapes || {}; MERGED = m.merged || {}; HOME = m.bounds;
@@ -218,6 +223,7 @@ map.on('moveend', () => {
 let pos = null, watch = null, follow = false, dot, halo;
 function setFollow(v) { follow = v; $('locBtn').classList.toggle('on', v); $('locBtn').setAttribute('aria-pressed', v); }
 function startGps() {
+  if (native) return void call('gps');
   if (!navigator.geolocation) return say('Ce navigateur ne donne pas accès au GPS.', 0);
   if (watch !== null) navigator.geolocation.clearWatch(watch);
   watch = navigator.geolocation.watchPosition(onFix, e => {
@@ -226,7 +232,7 @@ function startGps() {
   }, { enableHighAccuracy: true, maximumAge: 1000, timeout: 20000 });
 }
 function onFix(g) {
-  const first = !pos;
+  const first = !dot;
   pos = { lat: g.coords.latitude, lng: g.coords.longitude, acc: g.coords.accuracy, alt: g.coords.altitude, t: g.timestamp };
   if (first) {
     halo = L.circle(pos, { radius: pos.acc, weight: 1, color: '#1a73e8', fillOpacity: .12, interactive: false }).addTo(map);
@@ -236,6 +242,17 @@ function onFix(g) {
   if (follow) map.setView(pos, first ? Math.max(map.getZoom(), 17) : map.getZoom());
   if (rec) { track(); checkExit(); }
 }
+// L'app iPhone livre ici chaque position, ou d'un coup toutes celles prises écran verrouillé.
+window.nativeFixes = list => {
+  list.forEach((f, i) => {
+    const g = { coords: { latitude: f.lat, longitude: f.lng, accuracy: f.acc, altitude: f.alt }, timestamp: f.t };
+    if (i === list.length - 1) return onFix(g);
+    pos = { lat: f.lat, lng: f.lng, acc: f.acc, alt: f.alt, t: f.t };
+    if (rec) { track(false); checkExit(); }
+  });
+  return list.length;
+};
+window.nativeGpsDenied = () => { setFollow(false); say('Position refusée. Autorise la localisation pour cette app dans les réglages du téléphone.', 0); };
 $('locBtn').onclick = () => {
   setFollow(true);
   if (pos) map.setView(pos, Math.max(map.getZoom(), 17)); else say('Recherche de ta position…');
@@ -259,7 +276,8 @@ const pts = segs => segs.map(s => s.map(p => [p[0], p[1]]));
 const length = segs => segs.reduce((d, s) => d + s.reduce((e, p, i) => i ? e + map.distance([p[0], p[1]], [s[i - 1][0], s[i - 1][1]]) : 0, 0), 0);
 let pocket = false, rec = null, recLine, lastGood = 0, wake = null;
 
-function track() {
+function track(save = true) {
+  if (pos.t <= lastGood) return; // position déjà comptée
   if (pos.acc > MAX_ACC || pos.t < rec.start - 5000) return showStats();
   const p = [+pos.lat.toFixed(6), +pos.lng.toFixed(6), pos.t, pos.alt == null ? null : Math.round(pos.alt)];
   // Un long silence du GPS coupe la ligne au lieu d'inventer un tracé droit.
@@ -267,9 +285,10 @@ function track() {
   lastGood = pos.t;
   const s = rec.segs.at(-1), q = s.at(-1);
   if (!q || map.distance([q[0], q[1]], p.slice(0, 2)) >= Math.max(MIN_STEP, pos.acc * .4)) {
-    s.push(p); recLine.setLatLngs(pts(rec.segs)); put('kv', rec, 'rec').catch(saveFail);
-  }
-  showStats();
+    s.push(p);
+    if (save) { recLine.setLatLngs(pts(rec.segs)); put('kv', rec, 'rec').catch(saveFail); }
+  } else if (save && native) { recLine.setLatLngs(pts(rec.segs)); put('kv', rec, 'rec').catch(saveFail); }
+  if (save) showStats();
 }
 function showStats() {
   if (!rec) return;
@@ -286,42 +305,51 @@ function showStats() {
 }
 setInterval(showStats, 1000);
 async function keepAwake() {
-  if (!rec || document.visibilityState !== 'visible' || (wake && !wake.released)) return;
+  if (native || !rec || document.visibilityState !== 'visible' || (wake && !wake.released)) return;
   try { wake = await navigator.wakeLock.request('screen'); } catch { wake = null; }
 }
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') { keepAwake(); if (rec) startGps(); } });
 function beginRec(r) {
   rec = r; lastGood = r.segs.at(-1)?.at(-1)?.[2] || 0;
   recLine = L.polyline(pts(r.segs), { ...recStyle, interactive: false }).addTo(map);
-  $('pocketBtn').hidden = false;
+  $('pocketBtn').hidden = !!native;
   $('recBtn').textContent = 'Terminer la marche'; $('recBtn').classList.add('live'); $('stats').hidden = false;
   setFollow(true); startGps(); keepAwake(); showStats();
+  sendZones();
 }
 $('recBtn').onclick = async () => {
   resetExit();
   if (!rec) {
+    if (native) await call('fresh');
     unlockAudio();
-    const r = { id: crypto.randomUUID(), start: Date.now(), segs: [] };
+    const r = { id: uid(), start: Date.now(), segs: [] };
     beginRec(r);
     put('kv', r, 'rec').catch(saveFail);
     navigator.storage?.persist?.();
-    return say('Garde l’app ouverte et l’écran allumé pendant la marche.', 7000);
+    return say(native ? 'Marche démarrée. Tu peux verrouiller l’écran et mettre le téléphone dans ta poche.' : 'Garde l’app ouverte et l’écran allumé pendant la marche.', 7000);
   }
   const r = rec, segs = r.segs.filter(s => s.length > 1);
   const t = { id: r.id, name: 'Marche du ' + when(r.start), start: r.start, end: Date.now(), segs };
   if (segs.length) { try { await put('trails', t); } catch { return saveFail(); } }
+  if (native) call('stop');
   rec = null; recLine.remove(); wake?.release?.(); wake = null;
   $('pocketBtn').hidden = true;
   $('recBtn').textContent = 'Démarrer la marche'; $('recBtn').classList.remove('live'); $('stats').hidden = true;
   await del('kv', 'rec').catch(() => {});
   if (!segs.length) return say('Marche trop courte : aucun tracé enregistré.');
-  addTrail(t); openTrail(t);
+  addTrail(t); openTrail(t); backup();
 };
 
 /* ---------- Alerte de sortie des lots ---------- */
 const EXIT_MIN = 10; // mètres hors des lots avant d'alerter, ou plus si le GPS est moins précis
 let zone = localStorage.getItem('alerte') === 'vert' ? 'vert' : 'tout'; // vert seulement, ou vert et bleu
 const zoneIds = () => zone === 'vert' ? [...MY_LOTS] : [...MY_LOTS, ...ACCESS];
+// Donne à l'iPhone les contours à surveiller pendant la marche.
+function sendZones() {
+  if (!native || !rec) return;
+  const ids = zoneIds(), ready = ids.length && ids.every(i => lots.has(i));
+  call('start', { zones: ready ? ids.flatMap(i => lots.get(i).polys) : [], label: zone === 'vert' ? 'ton boisé' : 'tes lots' });
+}
 let lastBeep = 0;
 let wasIn = false, isOut = false, outFixes = 0, audio = null;
 function edgeDistance(p, ids) { // distance en mètres jusqu'au lot le plus proche
@@ -367,7 +395,7 @@ function checkExit() {
   if (!isOut) {
     outFixes = d > Math.max(EXIT_MIN, pos.acc) ? outFixes + 1 : 0;
     if (outFixes < 2) return;
-    isOut = true; lastBeep = Date.now(); beep(); navigator.vibrate?.([300, 150, 300]);
+    isOut = true; lastBeep = Date.now(); if (!native) { beep(); navigator.vibrate?.([300, 150, 300]); }
   } else if (pocket && Date.now() - lastBeep > 20000) { lastBeep = Date.now(); beep(); } // rappel sonore dans la poche
   $('exit').textContent = `${zone === 'vert' ? 'Tu es sorti de ton boisé' : 'Tu es sorti de tes lots'}, à ${Math.round(d)} m de la limite`;
   $('exit').hidden = false;
@@ -375,7 +403,7 @@ function checkExit() {
 
 for (const b of document.querySelectorAll('[name=zone]')) {
   b.checked = b.value === zone;
-  b.onchange = () => { zone = b.value; localStorage.setItem('alerte', zone); resetExit(); if (rec && pos) checkExit(); };
+  b.onchange = () => { zone = b.value; localStorage.setItem('alerte', zone); resetExit(); if (rec && pos) checkExit(); sendZones(); };
 }
 
 /* ---------- Mode poche : écran noir, touches bloquées, GPS et bips actifs ---------- */
@@ -400,7 +428,7 @@ $('pocket').addEventListener('touchmove', e => e.preventDefault(), { passive: fa
 $('pocket').addEventListener('touchstart', e => { if (e.touches.length > 1) endHold(); e.preventDefault(); }, { passive: false });
 let hiddenAt = 0;
 document.addEventListener('visibilitychange', () => {
-  if (!rec) return;
+  if (!rec || native) return;
   if (document.visibilityState === 'hidden') { hiddenAt = Date.now(); return; }
   if (hiddenAt && Date.now() - hiddenAt > 15000) say(`Suivi interrompu pendant ${dur(Date.now() - hiddenAt)} : l’écran s’est éteint ou l’app était fermée.`, 0);
   hiddenAt = 0;
@@ -420,7 +448,7 @@ function openTrail(t) {
   $('trailInfo').textContent = `${km(length(t.segs))} · ${spent(t.end - t.start)} · ${when(t.start)}`;
   $('trailForm').onsubmit = async e => {
     e.preventDefault(); t.name = $('trailName').value.trim() || t.name;
-    await put('trails', t).catch(saveFail); $('trailDlg').close();
+    await put('trails', t).catch(saveFail); $('trailDlg').close(); backup();
   };
   $('trailGpx').onclick = () => {
     const x = s => s.replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
@@ -428,7 +456,7 @@ function openTrail(t) {
     share(`<?xml version="1.0" encoding="UTF-8"?>\n<gpx version="1.1" creator="Boise Mercier" xmlns="http://www.topografix.com/GPX/1/1"><trk><name>${x(t.name)}</name>${body}</trk></gpx>`, 'sentier.gpx', 'application/gpx+xml');
   };
   armDelete($('trailDel'), async () => {
-    await del('trails', t.id); trails.get(t.id).line.remove(); trails.delete(t.id); $('trailDlg').close();
+    await del('trails', t.id); trails.get(t.id).line.remove(); trails.delete(t.id); $('trailDlg').close(); backup();
   });
   $('trailDlg').showModal();
 }
@@ -473,16 +501,16 @@ function openNote(n, where) {
   $('noteText').value = n.text; $('newType').hidden = true; $('noteMore').hidden = !old;
   $('noteDone').textContent = n.done ? 'Rouvrir' : 'Marquer comme réglé';
   $('noteDone').onclick = () => { draft.done = !draft.done; saveNote(); };
-  armDelete($('noteDel'), async () => { await del('notes', n.id); notes.get(n.id).mk.remove(); notes.delete(n.id); $('noteDlg').close(); });
+  armDelete($('noteDel'), async () => { await del('notes', n.id); notes.get(n.id).mk.remove(); notes.delete(n.id); $('noteDlg').close(); backup(); });
   drawTypes(); $('noteDlg').showModal();
 }
 async function saveNote() {
   draft.text = $('noteText').value.trim();
   try { await put('notes', draft); } catch { return saveFail(); }
-  addNote(draft); $('noteDlg').close();
+  addNote(draft); $('noteDlg').close(); backup();
 }
 $('noteForm').onsubmit = e => { e.preventDefault(); saveNote(); };
-const newNote = (p, where) => openNote({ id: crypto.randomUUID(), lat: p.lat, lng: p.lng, t: Date.now(), icon: BASE_TYPES[1][0], type: BASE_TYPES[1][1], text: '', done: false }, where);
+const newNote = (p, where) => openNote({ id: uid(), lat: p.lat, lng: p.lng, t: Date.now(), icon: BASE_TYPES[1][0], type: BASE_TYPES[1][1], text: '', done: false }, where);
 $('noteBtn').onclick = () => {
   if (pos && Date.now() - pos.t < 30000) newNote(pos, `À ta position (±${Math.round(pos.acc)} m)`);
   else newNote(map.getCenter(), 'Au centre de la carte, faute de position GPS récente');
@@ -552,6 +580,7 @@ $('calBtn').onclick = () => { const d = new Date(); month = new Date(d.getFullYe
 
 /* ---------- Partage et copie ---------- */
 async function share(text, name, type) {
+  if (native) return void call('share', { text, name });
   const f = new File([text], name, { type });
   if (matchMedia('(pointer:coarse)').matches && navigator.canShare?.({ files: [f] })) {
     try { return await navigator.share({ files: [f] }); } catch (e) { if (e.name === 'AbortError') return; }
@@ -559,14 +588,21 @@ async function share(text, name, type) {
   const a = document.createElement('a'); a.href = URL.createObjectURL(f); a.download = name; a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 10000);
 }
-$('bkOut').onclick = () => share(JSON.stringify({ app: 'boise-mercier', v: 1, trails: [...trails.values()].map(x => x.t), notes: [...notes.values()].map(x => x.n), types: myTypes, myLots: HOME ? { ids: [...MY_LOTS], access: [...ACCESS], shapes: SHAPES, merged: MERGED, bounds: HOME } : undefined }), `boise-mercier-${new Date().toLocaleDateString('fr-CA')}.json`, 'application/json');
+const everything = () => JSON.stringify({ app: 'boise-mercier', v: 1, trails: [...trails.values()].map(x => x.t), notes: [...notes.values()].map(x => x.n), types: myTypes, myLots: HOME ? { ids: [...MY_LOTS], access: [...ACCESS], shapes: SHAPES, merged: MERGED, bounds: HOME } : undefined });
+// Dans l'app iPhone, une copie est aussi gardée dans les fichiers de l'app à chaque changement.
+function backup() { if (native) call('backup', { text: everything() }); }
+$('bkOut').onclick = () => share(everything(), `boise-mercier-${new Date().toLocaleDateString('fr-CA')}.json`, 'application/json');
 $('bkIn').onclick = () => $('bkFile').click();
 $('bkFile').onchange = async e => {
   const file = e.target.files[0]; e.target.value = '';
   if (!file) return;
   $('listDlg').close();
   try {
-    const j = JSON.parse(await file.text());
+    await restore(await file.text());
+  } catch { say('Ce fichier n’est pas une copie valide de l’app.'); }
+};
+async function restore(text) {
+    const j = JSON.parse(text);
     if (j.app !== 'boise-mercier') throw 0;
     for (const t of j.trails) { await put('trails', t); addTrail(t); }
     for (const n of j.notes) { await put('notes', n); addNote(n); }
@@ -575,8 +611,8 @@ $('bkFile').onchange = async e => {
     if (j.myLots) { await put('kv', j.myLots, 'myLots'); useMyLots(j.myLots); setFollow(false); goHome(); refreshLots(); preloadHome(); }
     const n = ids => ids.reduce((s, i) => s + (MERGED[i]?.length || 1), 0);
     say(`Importé : ${j.trails.length} sentier(s), ${j.notes.length} note(s)${j.myLots ? `, ${n([...MY_LOTS])} lots du boisé, ${n([...ACCESS])} lots d’accès` : ''}.`);
-  } catch { say('Ce fichier n’est pas une copie valide de l’app.'); }
-};
+    backup();
+}
 
 /* ---------- Démarrage ---------- */
 (async () => {
@@ -589,9 +625,14 @@ $('bkFile').onchange = async e => {
     (await all('trails')).forEach(addTrail);
     (await all('notes')).forEach(addNote);
     const r = await get('kv', 'rec');
+    if (native && !m && !trails.size && !notes.size) {
+      const copy = await call('restore');
+      if (copy) await restore(copy);
+    }
     if (r && !rec) { beginRec(r); say('Ta marche en cours a été reprise.'); }
   } catch { saveFail(); }
   if (!rec) startGps();
   preloadHome();
+  if (native) return void call('ready');
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
 })();

@@ -1,0 +1,29 @@
+name: BoiseMercier
+options: { bundleIdPrefix: ca.boisemercier, deploymentTarget: { iOS: "16.0" }, createIntermediateGroups: true }
+settings:
+  base: { SWIFT_VERSION: "5.0", MARKETING_VERSION: "1.0", CURRENT_PROJECT_VERSION: "1", TARGETED_DEVICE_FAMILY: "1", ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon }
+targets:
+  BoiseMercier:
+    type: application
+    platform: iOS
+    scheme: {}
+    sources:
+      - Sources
+      - Assets.xcassets
+      - { path: web, type: folder, buildPhase: resources }
+      - { path: Tests/autotest.js, buildPhase: resources }
+    settings: { base: { PRODUCT_BUNDLE_IDENTIFIER: ca.boisemercier.app } }
+    info:
+      path: Info.plist
+      properties:
+        CFBundleDisplayName: Boisé Mercier
+        CFBundleDevelopmentRegion: fr
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        UILaunchScreen: { UIColorName: LaunchBG }
+        UIBackgroundModes: [location]
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
+        ITSAppUsesNonExemptEncryption: false
+        NSLocationWhenInUseUsageDescription: Pour te montrer sur la carte, tracer tes marches et t'alerter quand tu sors de tes lots, même écran verrouillé.
