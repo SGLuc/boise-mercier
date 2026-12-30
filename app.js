@@ -52,21 +52,54 @@ const dur = ms => {
 /* ---------- Carte ---------- */
 let view = null;
 try { view = JSON.parse(localStorage.getItem('view')); } catch { /* vue par défaut */ }
-const map = L.map('map', { zoomControl: false, maxZoom: 21, zoomSnap: 0.25 });
+const map = L.map('map', {
+  zoomControl: false, maxZoom: 21, zoomSnap: 0.25,
+  rotate: true, bearing: 0, rotateControl: false, touchRotate: false, shiftKeyRotate: false
+});
 let HOME = null; // limites de mon boisé, lues dans le fichier importé
-const goHome = () => HOME && map.fitBounds(HOME, { paddingTopLeft: [16, 70], paddingBottomRight: [76, 110] });
+const VERTICAL = 81; // rotation qui met le boisé debout, la rue en bas
+let vertical = localStorage.getItem('vertical') !== '0', homeShown = false;
+// La vue la plus large montre l'ensemble de mes lots, 15 % plus grand, selon l'orientation de la carte.
+function homeView() {
+  const t = map.getBearing() * Math.PI / 180, c = Math.cos(t), s = Math.sin(t);
+  const [[y0, x0], [y1, x1]] = HOME;
+  const mine = myLayer.getLayers().flatMap(l => l.getLatLngs().flat(Infinity));
+  const p = (mine.length ? mine : [[y0, x0], [y0, x1], [y1, x0], [y1, x1]]).map(q => map.project(q, 0)).map(q => [q.x * c - q.y * s, q.x * s + q.y * c]);
+  const xs = p.map(q => q[0]), ys = p.map(q => q[1]), l = Math.min(...xs), r = Math.max(...xs), u = Math.min(...ys), d = Math.max(...ys);
+  const x = (l + r) / 2, y = (u + d) / 2, size = map.getSize();
+  return { zoom: Math.log2(Math.min(size.x / (r - l), size.y / (d - u)) / 1.15), center: map.unproject([x * c + y * s, y * c - x * s], 0) };
+}
+function limitZoom() { if (HOME) map.setMinZoom(homeView().zoom); }
+function goHome() {
+  if (!HOME) return;
+  limitZoom();
+  map.setView(homeView().center, map.getMinZoom(), { animate: false });
+  homeShown = true;
+}
+function turn() {
+  const b = HOME && vertical ? VERTICAL : 0;
+  map.setBearing(b); limitZoom();
+  $('northBtn').querySelector('svg').style.transform = `rotate(${b}deg)`;
+  $('northBtn').setAttribute('aria-label', b ? 'Remettre le nord en haut' : 'Voir le boisé à la verticale');
+}
+map.on('resize', limitZoom);
+map.on('dragstart zoomstart', () => { homeShown = false; });
 map.setView(view?.c || [45.4, -73.7], view?.z || 10);
 const tiles = (url, attribution, maxNativeZoom) => L.tileLayer(url, { attribution, maxNativeZoom, maxZoom: 21, crossOrigin: 'anonymous' });
 const sat = tiles('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', 'Imagerie © Esri, Maxar, Earthstar Geographics', 18).addTo(map);
 const plan = tiles('https://tile.openstreetmap.org/{z}/{x}/{y}.png', '© OpenStreetMap', 19);
-L.control.layers({ 'Satellite': sat, 'Carte': plan }, null, { position: 'topright' }).addTo(map);
+// Couches indépendantes : chaque groupe vide sert d'interrupteur dans le menu des couches.
+const layerSwitch = { cadastre: L.layerGroup(), numeros: L.layerGroup(), boise: L.layerGroup() };
+for (const [k, g] of Object.entries(layerSwitch)) if (localStorage.getItem('couche-' + k) !== '0') g.addTo(map);
+const isOn = k => map.hasLayer(layerSwitch[k]);
+L.control.layers({ 'Satellite': sat, 'Carte': plan }, { 'Lignes de cadastre': layerSwitch.cadastre, 'Numéros de lots': layerSwitch.numeros, 'Mon boisé et accès': layerSwitch.boise }, { position: 'topright' }).addTo(map);
 L.control.scale({ imperial: false, position: 'topright' }).addTo(map);
 map.attributionControl.setPrefix('').addAttribution('Cadastre © Gouvernement du Québec');
 
 /* ---------- Lots du cadastre ---------- */
 const LOTS_URL = 'https://geo.environnement.gouv.qc.ca/donnees/rest/services/Reference/Cadastre_allege/MapServer/0/query';
 const CZ = 16, LOT_MIN_ZOOM = 14, LABEL_ZOOM = 17, LOT_MAX_AGE = 60 * 864e5;
-map.createPane('lots').style.zIndex = 350;
+map.createPane('lots', map.getPane('rotatePane')).style.zIndex = 350;
 map.getPane('lots').style.pointerEvents = 'none';
 const lotCanvas = L.canvas({ pane: 'lots', padding: 0.3 });
 const lotLayer = L.layerGroup().addTo(map), labelLayer = L.layerGroup().addTo(map);
@@ -74,7 +107,6 @@ const lotLayer = L.layerGroup().addTo(map), labelLayer = L.layerGroup().addTo(ma
 let MY_LOTS = new Set(), ACCESS = new Set(); // boisé, et lots voisins où se trouvent les entrées
 const myLayer = L.layerGroup().addTo(map);
 const lots = new Map(), cells = new Map();
-let lotsOn = localStorage.getItem('lots') !== '0';
 
 const lng = (x, z) => x / 2 ** z * 360 - 180;
 const lat = (y, z) => Math.atan(Math.sinh(Math.PI * (1 - 2 * y / 2 ** z))) * 180 / Math.PI;
@@ -110,6 +142,7 @@ function addLots(features) {
     lots.set(id, { id, polys, layer, bounds: layer.getBounds() });
     (mine ? myLayer : lotLayer).addLayer(layer);
   }
+  if (map.hasLayer(myLayer)) myLayer.eachLayer(l => l.bringToFront());
 }
 async function loadCell(x, y) {
   const k = x + '/' + y;
@@ -130,10 +163,10 @@ async function loadCell(x, y) {
   drawLabels();
 }
 function refreshLots() {
-  const show = lotsOn && map.getZoom() >= LOT_MIN_ZOOM;
-  for (const l of [lotLayer, labelLayer]) show ? l.addTo(map) : l.remove();
-  lotsOn ? myLayer.addTo(map) : myLayer.remove();
-  if (!show) return;
+  const near = map.getZoom() >= LOT_MIN_ZOOM, show = (l, on) => on ? l.addTo(map) : l.remove();
+  show(lotLayer, near && isOn('cadastre')); show(labelLayer, near && isOn('numeros')); show(myLayer, isOn('boise'));
+  if (isOn('boise')) myLayer.eachLayer(l => l.bringToFront());
+  if (!near || !(isOn('cadastre') || isOn('numeros'))) return;
   const b = map.getBounds(), [x0, y0] = cellOf(b.getNorthWest()), [x1, y1] = cellOf(b.getSouthEast());
   if ((x1 - x0 + 1) * (y1 - y0 + 1) <= 60) for (let x = x0; x <= x1; x++) for (let y = y0; y <= y1; y++) loadCell(x, y);
   drawLabels();
@@ -143,11 +176,12 @@ async function preloadHome() {
   if (!HOME) return;
   const [x0, y0] = cellOf({ lat: HOME[1][0], lng: HOME[0][1] }), [x1, y1] = cellOf({ lat: HOME[0][0], lng: HOME[1][1] });
   for (let x = x0 - 1; x <= x1 + 1; x++) await Promise.all(Array.from({ length: y1 - y0 + 3 }, (_, i) => loadCell(x, y0 - 1 + i)));
+  homeShown ? goHome() : limitZoom();
 }
 function useMyLots(m) {
   MY_LOTS = new Set(m.ids); ACCESS = new Set(m.access || []); HOME = m.bounds;
   for (const l of [lotLayer, labelLayer, myLayer]) l.clearLayers();
-  lots.clear(); cells.clear();
+  lots.clear(); cells.clear(); turn();
 }
 function ringArea(r) { // m², signé
   const k = Math.PI / 180 * 6371008.8, c = Math.cos(r[0][1] * Math.PI / 180);
@@ -178,20 +212,24 @@ function center(l) {
 }
 function drawLabels() {
   labelLayer.clearLayers();
-  if (!lotsOn || map.getZoom() < LABEL_ZOOM) return;
+  if (!isOn('numeros') || map.getZoom() < LABEL_ZOOM) return;
   const b = map.getBounds();
   for (const l of lots.values()) {
     if (!b.intersects(l.bounds)) continue;
-    const w = map.latLngToContainerPoint(l.bounds.getSouthEast()).x - map.latLngToContainerPoint(l.bounds.getNorthWest()).x;
+    const w = Math.abs(map.project(l.bounds.getSouthEast()).x - map.project(l.bounds.getNorthWest()).x);
     if (w < 55) continue;
     L.marker(l.c ||= center(l), { interactive: false, keyboard: false, icon: L.divIcon({ className: 'lot', html: l.id.replace(/[<&]/g, ''), iconSize: [80, 14] }) }).addTo(labelLayer);
   }
 }
-function paintLotsBtn() { $('lotsBtn').classList.toggle('on', lotsOn); $('lotsBtn').setAttribute('aria-pressed', lotsOn); }
+function paintLotsBtn() { $('lotsBtn').classList.toggle('on', isOn('cadastre')); $('lotsBtn').setAttribute('aria-pressed', isOn('cadastre')); }
 $('lotsBtn').onclick = () => {
-  lotsOn = !lotsOn; localStorage.setItem('lots', lotsOn ? '1' : '0'); paintLotsBtn(); refreshLots();
-  if (lotsOn && map.getZoom() < LOT_MIN_ZOOM) say('Rapproche la carte pour voir les lots.');
+  isOn('cadastre') ? layerSwitch.cadastre.remove() : layerSwitch.cadastre.addTo(map);
+  if (isOn('cadastre') && map.getZoom() < LOT_MIN_ZOOM) say('Rapproche la carte pour voir les lots.');
 };
+map.on('overlayadd overlayremove', () => {
+  for (const k in layerSwitch) localStorage.setItem('couche-' + k, isOn(k) ? '1' : '0');
+  paintLotsBtn(); refreshLots();
+});
 map.on('moveend', () => {
   const c = map.getCenter();
   localStorage.setItem('view', JSON.stringify({ c: [c.lat, c.lng], z: map.getZoom() }));
@@ -224,6 +262,11 @@ $('locBtn').onclick = () => {
   setFollow(true);
   if (pos) map.setView(pos, Math.max(map.getZoom(), 17)); else say('Recherche de ta position…');
   startGps();
+};
+$('northBtn').onclick = () => {
+  if (!HOME) return say('Importe d’abord ton fichier de lots : bouton liste, puis Importer.', 8000);
+  vertical = !vertical; localStorage.setItem('vertical', vertical ? '1' : '0');
+  const was = homeShown; turn(); if (was) goHome();
 };
 $('homeBtn').onclick = () => {
   if (!HOME) return say('Importe d’abord ton fichier de lots : bouton liste, puis Importer.', 8000);
@@ -373,7 +416,7 @@ let spot = null;
 function hidePlace() { $('place').hidden = true; spot?.remove(); spot = null; }
 map.on('click', e => {
   hidePlace();
-  const l = lotsOn && lotAt(e.latlng), a = l && lotArea(l);
+  const l = lotAt(e.latlng), a = l && lotArea(l);
   spot = L.circleMarker(e.latlng, { radius: 6, color: '#fff', weight: 2, fillColor: '#24583a', fillOpacity: 1, interactive: false }).addTo(map);
   $('placeText').textContent = l ? `${MY_LOTS.has(l.id) ? 'Mon lot' : ACCESS.has(l.id) ? 'Accès, lot' : 'Lot'} ${l.id} · environ ${a >= 10000 ? (a / 10000).toFixed(2).replace('.', ',') + ' ha' : Math.round(a) + ' m²'}` : 'Point choisi';
   $('placeNote').onclick = () => newNote(e.latlng, l ? `Lot ${l.id}` : 'Au point choisi');
