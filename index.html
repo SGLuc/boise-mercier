@@ -34,6 +34,7 @@
   <div id="place" hidden><span id="placeText"></span><button id="placeNote">Note ici</button><button id="placeClose">Fermer</button></div>
 </div>
 <div class="side">
+  <button class="round" id="pocketBtn" aria-label="Mode poche : écran noir verrouillé" hidden><svg viewBox="0 0 24 24"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg></button>
   <button class="round" id="northBtn" aria-label="Tourner la carte"><svg viewBox="0 0 24 24"><path d="M12 2l5 10H7z" fill="#c62f26" stroke="none"/><path d="M12 22l5-10H7z" fill="#8a958c" stroke="none"/></svg></button>
   <button class="round on" id="lotsBtn" aria-label="Afficher les lignes de cadastre" aria-pressed="true"><svg viewBox="0 0 24 24"><path d="M3 5l8-2 10 3v13l-9 2-9-3zM11 3l1 18M3 12l18-1"/></svg></button>
   <button class="round" id="homeBtn" aria-label="Voir tout mon boisé"><svg viewBox="0 0 24 24"><path d="M12 2l6 8h-3l4 6H5l4-6H6zM12 16v6"/></svg></button>
@@ -42,6 +43,13 @@
   <button class="round" id="locBtn" aria-label="Suivre ma position"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="6"/><path d="M12 2v4M12 18v4M2 12h4M18 12h4"/></svg></button>
 </div>
 <div class="bar"><button id="recBtn">Démarrer la marche</button><button id="noteBtn">Ajouter une note</button></div>
+
+<div id="pocket" hidden>
+  <p id="pocketStats"></p>
+  <button id="pocketHold"><span>Maintenir 2 secondes pour déverrouiller</span></button>
+  <p>Suivi actif. N’appuie pas sur le bouton de côté : le GPS s’arrêterait.</p>
+  <p id="pocketWarn" hidden>L’écran risque de s’éteindre. Dans Réglages, Luminosité et affichage, mets Verrouillage auto à Jamais pendant ta marche.</p>
+</div>
 
 <dialog id="noteDlg" aria-labelledby="noteTitle"><form class="sheet" id="noteForm">
   <h2 id="noteTitle">Nouvelle note</h2><p id="noteWhere"></p>

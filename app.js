@@ -257,7 +257,7 @@ const MAX_ACC = 35, MIN_STEP = 4, GAP = 60000;
 const trailStyle = { color: '#ff6a2b', weight: 5, opacity: .9 }, recStyle = { color: '#e0208a', weight: 6, opacity: .95 };
 const pts = segs => segs.map(s => s.map(p => [p[0], p[1]]));
 const length = segs => segs.reduce((d, s) => d + s.reduce((e, p, i) => i ? e + map.distance([p[0], p[1]], [s[i - 1][0], s[i - 1][1]]) : 0, 0), 0);
-let rec = null, recLine, lastGood = 0, wake = null;
+let pocket = false, rec = null, recLine, lastGood = 0, wake = null;
 
 function track() {
   if (pos.acc > MAX_ACC || pos.t < rec.start - 5000) return showStats();
@@ -282,6 +282,7 @@ function showStats() {
   const nums = document.createElement('div'); nums.className = 'nums';
   nums.append(cell(km(length(rec.segs)), 'parcourus'), cell(dur(Date.now() - rec.start), 'de marche'));
   $('stats').replaceChildren(nums, small);
+  if (pocket) $('pocketStats').textContent = `${km(length(rec.segs))} · ${dur(Date.now() - rec.start)}`;
 }
 setInterval(showStats, 1000);
 async function keepAwake() {
@@ -292,6 +293,7 @@ document.addEventListener('visibilitychange', () => { if (document.visibilitySta
 function beginRec(r) {
   rec = r; lastGood = r.segs.at(-1)?.at(-1)?.[2] || 0;
   recLine = L.polyline(pts(r.segs), { ...recStyle, interactive: false }).addTo(map);
+  $('pocketBtn').hidden = false;
   $('recBtn').textContent = 'Terminer la marche'; $('recBtn').classList.add('live'); $('stats').hidden = false;
   setFollow(true); startGps(); keepAwake(); showStats();
 }
@@ -309,6 +311,7 @@ $('recBtn').onclick = async () => {
   const t = { id: r.id, name: 'Marche du ' + when(r.start), start: r.start, end: Date.now(), segs };
   if (segs.length) { try { await put('trails', t); } catch { return saveFail(); } }
   rec = null; recLine.remove(); wake?.release?.(); wake = null;
+  $('pocketBtn').hidden = true;
   $('recBtn').textContent = 'Démarrer la marche'; $('recBtn').classList.remove('live'); $('stats').hidden = true;
   await del('kv', 'rec').catch(() => {});
   if (!segs.length) return say('Marche trop courte : aucun tracé enregistré.');
@@ -319,6 +322,7 @@ $('recBtn').onclick = async () => {
 const EXIT_MIN = 10; // mètres hors des lots avant d'alerter, ou plus si le GPS est moins précis
 let zone = localStorage.getItem('alerte') === 'vert' ? 'vert' : 'tout'; // vert seulement, ou vert et bleu
 const zoneIds = () => zone === 'vert' ? [...MY_LOTS] : [...MY_LOTS, ...ACCESS];
+let lastBeep = 0;
 let wasIn = false, isOut = false, outFixes = 0, audio = null;
 function edgeDistance(p, ids) { // distance en mètres jusqu'au lot le plus proche
   const kx = Math.cos(p.lat * Math.PI / 180) * 111320, ky = 111195;
@@ -337,6 +341,10 @@ function unlockAudio() {
 document.addEventListener('click', () => { if (rec) unlockAudio(); }, true);
 function beep() {
   if (!audio) return;
+  // Demande à l'iPhone de jouer le son même en mode silencieux, quand il le permet.
+  if (navigator.audioSession) {
+    try { navigator.audioSession.type = 'playback'; setTimeout(() => { navigator.audioSession.type = 'auto'; }, 2500); } catch { /* non géré */ }
+  }
   audio.resume();
   for (let i = 0; i < 3; i++) {
     const o = audio.createOscillator(), g = audio.createGain(), t = audio.currentTime + i * .35;
@@ -359,8 +367,8 @@ function checkExit() {
   if (!isOut) {
     outFixes = d > Math.max(EXIT_MIN, pos.acc) ? outFixes + 1 : 0;
     if (outFixes < 2) return;
-    isOut = true; beep(); navigator.vibrate?.([300, 150, 300]);
-  }
+    isOut = true; lastBeep = Date.now(); beep(); navigator.vibrate?.([300, 150, 300]);
+  } else if (pocket && Date.now() - lastBeep > 20000) { lastBeep = Date.now(); beep(); } // rappel sonore dans la poche
   $('exit').textContent = `${zone === 'vert' ? 'Tu es sorti de ton boisé' : 'Tu es sorti de tes lots'}, à ${Math.round(d)} m de la limite`;
   $('exit').hidden = false;
 }
@@ -369,6 +377,34 @@ for (const b of document.querySelectorAll('[name=zone]')) {
   b.checked = b.value === zone;
   b.onchange = () => { zone = b.value; localStorage.setItem('alerte', zone); resetExit(); if (rec && pos) checkExit(); };
 }
+
+/* ---------- Mode poche : écran noir, touches bloquées, GPS et bips actifs ---------- */
+let holdTimer = null;
+async function setPocket(on) {
+  pocket = on; $('pocket').hidden = !on; $('map').style.visibility = on ? 'hidden' : '';
+  if (!on) return;
+  document.querySelectorAll('dialog[open]').forEach(d => d.close());
+  unlockAudio(); showStats(); await keepAwake();
+  $('pocketWarn').hidden = !!wake && !wake.released;
+}
+$('pocketBtn').onclick = () => setPocket(true);
+const hold = $('pocketHold'), endHold = () => { clearTimeout(holdTimer); holdTimer = null; hold.classList.remove('on'); };
+hold.addEventListener('pointerdown', e => {
+  if (!e.isPrimary) return endHold();
+  hold.classList.add('on'); clearTimeout(holdTimer);
+  holdTimer = setTimeout(() => { endHold(); setPocket(false); }, 2000);
+});
+for (const t of ['pointerup', 'pointercancel', 'pointerleave']) hold.addEventListener(t, endHold);
+hold.addEventListener('contextmenu', e => e.preventDefault());
+$('pocket').addEventListener('touchmove', e => e.preventDefault(), { passive: false });
+$('pocket').addEventListener('touchstart', e => { if (e.touches.length > 1) endHold(); e.preventDefault(); }, { passive: false });
+let hiddenAt = 0;
+document.addEventListener('visibilitychange', () => {
+  if (!rec) return;
+  if (document.visibilityState === 'hidden') { hiddenAt = Date.now(); return; }
+  if (hiddenAt && Date.now() - hiddenAt > 15000) say(`Suivi interrompu pendant ${dur(Date.now() - hiddenAt)} : l’écran s’est éteint ou l’app était fermée.`, 0);
+  hiddenAt = 0;
+});
 
 /* ---------- Sentiers ---------- */
 const trails = new Map();
