@@ -1,4 +1,4 @@
-const SHELL='shell-v9', TILES='tiles-v1', MAX_TILES=4000;
+const SHELL='shell-v10', TILES='tiles-v1', MAX_TILES=4000;
 const FILES=['./','index.html','style.css','app.js','manifest.webmanifest','splash.jpg','icon-180.png','icon-192.png','icon-512.png',
  'https://unpkg.com/leaflet@1.9.4/dist/leaflet.css','https://unpkg.com/leaflet@1.9.4/dist/leaflet.js','https://unpkg.com/leaflet-rotate@0.6.2/dist/leaflet-rotate.js'];
 self.addEventListener('install',e=>e.waitUntil(caches.open(SHELL).then(c=>c.addAll(FILES)).then(()=>self.skipWaiting())));
