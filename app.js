@@ -71,7 +71,7 @@ map.getPane('lots').style.pointerEvents = 'none';
 const lotCanvas = L.canvas({ pane: 'lots', padding: 0.3 });
 const lotLayer = L.layerGroup().addTo(map), labelLayer = L.layerGroup().addTo(map);
 // Mes lots viennent d'un fichier importé et restent sur le téléphone, jamais dans le code.
-let MY_LOTS = new Set();
+let MY_LOTS = new Set(), ACCESS = new Set(); // boisé, et lots voisins où se trouvent les entrées
 const myLayer = L.layerGroup().addTo(map);
 const lots = new Map(), cells = new Map();
 let lotsOn = localStorage.getItem('lots') !== '0';
@@ -103,9 +103,9 @@ function addLots(features) {
     const id = f.properties.NO_LOT;
     if (!f.geometry || lots.has(id)) continue;
     const polys = f.geometry.type === 'Polygon' ? [f.geometry.coordinates] : f.geometry.coordinates;
-    const mine = MY_LOTS.has(id);
+    const access = ACCESS.has(id), mine = MY_LOTS.has(id) || access;
     const layer = L.polygon(polys.map(p => p.map(r => r.map(c => [c[1], c[0]]))), {
-      renderer: lotCanvas, pane: 'lots', interactive: false, color: mine ? '#4dff9a' : '#ffd84d', weight: mine ? 4 : 1.6, opacity: .95, fill: mine, fillOpacity: .13
+      renderer: lotCanvas, pane: 'lots', interactive: false, color: access ? '#5cc8ff' : mine ? '#4dff9a' : '#ffd84d', weight: access ? 3 : mine ? 4 : 1.6, opacity: .95, fill: mine, fillOpacity: .13
     });
     lots.set(id, { id, polys, layer, bounds: layer.getBounds() });
     (mine ? myLayer : lotLayer).addLayer(layer);
@@ -145,7 +145,7 @@ async function preloadHome() {
   for (let x = x0 - 1; x <= x1 + 1; x++) await Promise.all(Array.from({ length: y1 - y0 + 3 }, (_, i) => loadCell(x, y0 - 1 + i)));
 }
 function useMyLots(m) {
-  MY_LOTS = new Set(m.ids); HOME = m.bounds;
+  MY_LOTS = new Set(m.ids); ACCESS = new Set(m.access || []); HOME = m.bounds;
   for (const l of [lotLayer, labelLayer, myLayer]) l.clearLayers();
   lots.clear(); cells.clear();
 }
@@ -314,7 +314,7 @@ function openTrail(t) {
 }
 
 /* ---------- Notes ---------- */
-const BASE_TYPES = [['🚧', 'Voie obstruée'], ['🌳', 'Arbre tombé'], ['💧', 'Marécage'], ['🧹', 'Nettoyage à faire'], ['⚠️', 'Danger'], ['🦌', 'Faune'], ['📍', 'Point d’intérêt']];
+const BASE_TYPES = [['🚪', 'Entrée'], ['🚧', 'Voie obstruée'], ['🌳', 'Arbre tombé'], ['💧', 'Marécage'], ['🧹', 'Nettoyage à faire'], ['⚠️', 'Danger'], ['🦌', 'Faune'], ['📍', 'Point d’intérêt']];
 let myTypes = [];
 const notes = new Map();
 let draft = null;
@@ -362,7 +362,7 @@ async function saveNote() {
   addNote(draft); $('noteDlg').close();
 }
 $('noteForm').onsubmit = e => { e.preventDefault(); saveNote(); };
-const newNote = (p, where) => openNote({ id: crypto.randomUUID(), lat: p.lat, lng: p.lng, t: Date.now(), icon: BASE_TYPES[0][0], type: BASE_TYPES[0][1], text: '', done: false }, where);
+const newNote = (p, where) => openNote({ id: crypto.randomUUID(), lat: p.lat, lng: p.lng, t: Date.now(), icon: BASE_TYPES[1][0], type: BASE_TYPES[1][1], text: '', done: false }, where);
 $('noteBtn').onclick = () => {
   if (pos && Date.now() - pos.t < 30000) newNote(pos, `À ta position (±${Math.round(pos.acc)} m)`);
   else newNote(map.getCenter(), 'Au centre de la carte, faute de position GPS récente');
@@ -375,7 +375,7 @@ map.on('click', e => {
   hidePlace();
   const l = lotsOn && lotAt(e.latlng), a = l && lotArea(l);
   spot = L.circleMarker(e.latlng, { radius: 6, color: '#fff', weight: 2, fillColor: '#24583a', fillOpacity: 1, interactive: false }).addTo(map);
-  $('placeText').textContent = l ? `${MY_LOTS.has(l.id) ? 'Mon lot' : 'Lot'} ${l.id} · environ ${a >= 10000 ? (a / 10000).toFixed(2).replace('.', ',') + ' ha' : Math.round(a) + ' m²'}` : 'Point choisi';
+  $('placeText').textContent = l ? `${MY_LOTS.has(l.id) ? 'Mon lot' : ACCESS.has(l.id) ? 'Accès, lot' : 'Lot'} ${l.id} · environ ${a >= 10000 ? (a / 10000).toFixed(2).replace('.', ',') + ' ha' : Math.round(a) + ' m²'}` : 'Point choisi';
   $('placeNote').onclick = () => newNote(e.latlng, l ? `Lot ${l.id}` : 'Au point choisi');
   $('place').hidden = false;
 });
@@ -437,7 +437,7 @@ async function share(text, name, type) {
   const a = document.createElement('a'); a.href = URL.createObjectURL(f); a.download = name; a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 10000);
 }
-$('bkOut').onclick = () => share(JSON.stringify({ app: 'boise-mercier', v: 1, trails: [...trails.values()].map(x => x.t), notes: [...notes.values()].map(x => x.n), types: myTypes, myLots: HOME ? { ids: [...MY_LOTS], bounds: HOME } : undefined }), `boise-mercier-${new Date().toLocaleDateString('fr-CA')}.json`, 'application/json');
+$('bkOut').onclick = () => share(JSON.stringify({ app: 'boise-mercier', v: 1, trails: [...trails.values()].map(x => x.t), notes: [...notes.values()].map(x => x.n), types: myTypes, myLots: HOME ? { ids: [...MY_LOTS], access: [...ACCESS], bounds: HOME } : undefined }), `boise-mercier-${new Date().toLocaleDateString('fr-CA')}.json`, 'application/json');
 $('bkIn').onclick = () => $('bkFile').click();
 $('bkFile').onchange = async e => {
   const file = e.target.files[0]; e.target.value = '';
@@ -451,7 +451,7 @@ $('bkFile').onchange = async e => {
     for (const t of j.types) if (!myTypes.some(m => m[1] === t[1])) myTypes.push(t);
     await put('kv', myTypes, 'types');
     if (j.myLots) { await put('kv', j.myLots, 'myLots'); useMyLots(j.myLots); setFollow(false); goHome(); refreshLots(); preloadHome(); }
-    say(`Importé : ${j.trails.length} sentier(s), ${j.notes.length} note(s)${j.myLots ? `, ${j.myLots.ids.length} lots` : ''}.`);
+    say(`Importé : ${j.trails.length} sentier(s), ${j.notes.length} note(s)${j.myLots ? `, ${j.myLots.ids.length} lots du boisé, ${(j.myLots.access || []).length} lots d’accès` : ''}.`);
   } catch { say('Ce fichier n’est pas une copie valide de l’app.'); }
 };
 
