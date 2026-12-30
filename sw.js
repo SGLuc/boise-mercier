@@ -1,5 +1,5 @@
-const SHELL='shell-v1', TILES='tiles-v1', MAX_TILES=4000;
-const FILES=['./','index.html','style.css','app.js','manifest.webmanifest','icon-192.png','icon-512.png',
+const SHELL='shell-v2', TILES='tiles-v1', MAX_TILES=4000;
+const FILES=['./','index.html','style.css','app.js','manifest.webmanifest','icon-180.png','icon-192.png','icon-512.png',
  'https://unpkg.com/leaflet@1.9.4/dist/leaflet.css','https://unpkg.com/leaflet@1.9.4/dist/leaflet.js'];
 self.addEventListener('install',e=>e.waitUntil(caches.open(SHELL).then(c=>c.addAll(FILES)).then(()=>self.skipWaiting())));
 self.addEventListener('activate',e=>e.waitUntil(caches.keys().then(ks=>Promise.all(ks.filter(k=>k!==SHELL&&k!==TILES).map(k=>caches.delete(k)))).then(()=>self.clients.claim())));
