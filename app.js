@@ -89,19 +89,18 @@ const tiles = (url, attribution, maxNativeZoom) => L.tileLayer(url, { attributio
 const sat = tiles('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', 'Imagerie © Esri, Maxar, Earthstar Geographics', 18).addTo(map);
 const plan = tiles('https://tile.openstreetmap.org/{z}/{x}/{y}.png', '© OpenStreetMap', 19);
 // Couches indépendantes : chaque groupe vide sert d'interrupteur dans le menu des couches.
-const layerSwitch = { cadastre: L.layerGroup(), numeros: L.layerGroup() };
+const layerSwitch = { cadastre: L.layerGroup() };
 for (const [k, g] of Object.entries(layerSwitch)) if (localStorage.getItem('couche-' + k) !== '0') g.addTo(map);
 const isOn = k => map.hasLayer(layerSwitch[k]);
-L.control.layers({ 'Satellite': sat, 'Carte': plan }, { 'Lignes de cadastre': layerSwitch.cadastre, 'Numéros de lots': layerSwitch.numeros }, { position: 'topright' }).addTo(map);
+L.control.layers({ 'Satellite': sat, 'Carte': plan }, { 'Lignes de cadastre': layerSwitch.cadastre }, { position: 'topright' }).addTo(map);
 L.control.scale({ imperial: false, position: 'topright' }).addTo(map);
 
 /* ---------- Lots du cadastre ---------- */
 const LOTS_URL = 'https://geo.environnement.gouv.qc.ca/donnees/rest/services/Reference/Cadastre_allege/MapServer/0/query';
-const CZ = 16, LABEL_ZOOM = 15, LOT_MAX_AGE = 60 * 864e5;
+const CZ = 16, LOT_MAX_AGE = 60 * 864e5;
 map.createPane('lots', map.getPane('rotatePane')).style.zIndex = 350;
 map.getPane('lots').style.pointerEvents = 'none';
 const lotCanvas = L.canvas({ pane: 'lots', padding: 0.3 });
-const labelLayer = L.layerGroup().addTo(map);
 // Mes lots viennent d'un fichier importé et restent sur le téléphone, jamais dans le code.
 let MERGED = {}; // nom du contour -> numéros des lots réunis
 let SHAPES = {}; // lots affichés en partie seulement : tracé fourni par le fichier
@@ -160,12 +159,9 @@ async function loadCell(x, y) {
     }
   }
   cells.set(k, 'ok');
-  drawLabels();
 }
 function refreshLots() {
-  const show = (l, on) => on ? l.addTo(map) : l.remove();
-  show(myLayer, isOn('cadastre')); show(labelLayer, isOn('numeros'));
-  drawLabels();
+  isOn('cadastre') ? myLayer.addTo(map) : myLayer.remove();
 }
 // Mes lots sont chargés d'avance, pour marcher sans réseau.
 async function preloadHome() {
@@ -176,7 +172,7 @@ async function preloadHome() {
 }
 function useMyLots(m) {
   MY_LOTS = new Set(m.ids); ACCESS = new Set(m.access || []); SHAPES = m.shapes || {}; MERGED = m.merged || {}; HOME = m.bounds;
-  for (const l of [labelLayer, myLayer]) l.clearLayers();
+  myLayer.clearLayers();
   lots.clear(); cells.clear();
   addLots(Object.entries(SHAPES).map(([id, coordinates]) => ({ properties: { NO_LOT: id }, geometry: { type: 'MultiPolygon', coordinates } })));
   turn();
@@ -199,26 +195,6 @@ const inRing = (p, r) => {
 };
 const inLot = (p, l) => l.bounds.contains(p) && l.polys.some(q => inRing(p, q[0]) && !q.slice(1).some(h => inRing(p, h)));
 const lotAt = p => [...lots.values()].filter(l => inLot(p, l)).sort((a, b) => lotArea(a) - lotArea(b))[0];
-function center(l) {
-  const r = l.polys.map(p => p[0]).sort((a, b) => Math.abs(ringArea(b)) - Math.abs(ringArea(a)))[0], o = r[0];
-  let a = 0, x = 0, y = 0;
-  for (let i = 0; i < r.length - 1; i++) {
-    const ax = r[i][0] - o[0], ay = r[i][1] - o[1], bx = r[i + 1][0] - o[0], by = r[i + 1][1] - o[1], w = ax * by - bx * ay;
-    a += w; x += (ax + bx) * w; y += (ay + by) * w;
-  }
-  return a ? [o[1] + y / (3 * a), o[0] + x / (3 * a)] : l.bounds.getCenter();
-}
-function drawLabels() {
-  labelLayer.clearLayers();
-  if (!isOn('numeros') || map.getZoom() < LABEL_ZOOM) return;
-  const b = map.getBounds();
-  for (const l of lots.values()) {
-    if (!b.intersects(l.bounds)) continue;
-    const w = Math.abs(map.project(l.bounds.getSouthEast()).x - map.project(l.bounds.getNorthWest()).x);
-    if (w < 55) continue;
-    L.marker(l.c ||= center(l), { interactive: false, keyboard: false, icon: L.divIcon({ className: 'lot', html: l.id.replace(/[<&]/g, ''), iconSize: [80, 14] }) }).addTo(labelLayer);
-  }
-}
 function paintLotsBtn() { $('lotsBtn').classList.toggle('on', isOn('cadastre')); $('lotsBtn').setAttribute('aria-pressed', isOn('cadastre')); }
 $('lotsBtn').onclick = () => {
   isOn('cadastre') ? layerSwitch.cadastre.remove() : layerSwitch.cadastre.addTo(map);

@@ -43,7 +43,6 @@ input,textarea{width:100%;font-size:16px;font-weight:400;border:1px solid #aab3a
 .items .ic{font-size:22px;width:28px;text-align:center;flex:none}
 .pin{display:grid;place-items:center;background:#fff;border:2px solid var(--green);border-radius:50%;font-size:19px;box-shadow:0 2px 5px #0006}
 .pin.done{opacity:.55;border-color:#888}
-.lot{color:#fff;font:600 11px system-ui;text-shadow:0 0 3px #000,0 0 3px #000;white-space:nowrap;text-align:center}
 .calhead{display:flex;align-items:center;justify-content:space-between}
 .calhead h2::first-letter,#calDay::first-letter{text-transform:uppercase}
 .calhead button{width:48px;height:48px;border:0;background:none;font-size:30px;color:var(--green)}
