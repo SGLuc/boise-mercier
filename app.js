@@ -1,0 +1,474 @@
+'use strict';
+const $ = id => document.getElementById(id);
+
+/* ---------- Stockage local (IndexedDB) ---------- */
+const dbReady = new Promise((ok, no) => {
+  const r = indexedDB.open('boise-mercier', 1);
+  r.onupgradeneeded = () => {
+    for (const s of ['trails', 'notes']) r.result.createObjectStore(s, { keyPath: 'id' });
+    for (const s of ['lots', 'kv']) r.result.createObjectStore(s);
+  };
+  r.onsuccess = () => ok(r.result);
+  r.onerror = () => no(r.error);
+});
+async function db(store, mode, fn) {
+  const d = await dbReady;
+  return new Promise((ok, no) => {
+    const t = d.transaction(store, mode), q = fn(t.objectStore(store));
+    t.oncomplete = () => ok(q.result);
+    t.onerror = t.onabort = () => no(t.error);
+  });
+}
+const get = (s, k) => db(s, 'readonly', o => o.get(k));
+const all = s => db(s, 'readonly', o => o.getAll());
+const put = (s, v, k) => db(s, 'readwrite', o => k === undefined ? o.put(v) : o.put(v, k));
+const del = (s, k) => db(s, 'readwrite', o => o.delete(k));
+const saveFail = () => say('Enregistrement impossible sur ce téléphone. Vérifie l’espace libre.', 0);
+
+/* ---------- Messages et feuilles ---------- */
+let msgTimer;
+function say(text, ms = 5000) {
+  clearTimeout(msgTimer);
+  $('msg').textContent = text; $('msg').hidden = !text;
+  if (text && ms) msgTimer = setTimeout(() => { $('msg').hidden = true; }, ms);
+}
+document.querySelectorAll('[data-close]').forEach(b => { b.onclick = () => b.closest('dialog').close(); });
+document.querySelectorAll('dialog').forEach(d => d.addEventListener('click', e => { if (e.target === d) d.close(); }));
+// Supprimer demande un deuxième appui.
+function armDelete(btn, action) {
+  btn.textContent = 'Supprimer';
+  btn.onclick = () => {
+    btn.textContent = 'Appuie encore pour supprimer';
+    btn.onclick = action;
+  };
+}
+const when = t => new Date(t).toLocaleString('fr-CA', { dateStyle: 'medium', timeStyle: 'short' });
+const km = m => m < 1000 ? Math.round(m) + ' m' : (m / 1000).toFixed(2).replace('.', ',') + ' km';
+const dur = ms => {
+  const s = Math.max(0, Math.floor(ms / 1000)), h = Math.floor(s / 3600), p = n => String(n).padStart(2, '0');
+  return (h ? h + ':' + p(Math.floor(s / 60) % 60) : Math.floor(s / 60)) + ':' + p(s % 60);
+};
+
+/* ---------- Carte ---------- */
+let view = null;
+try { view = JSON.parse(localStorage.getItem('view')); } catch { /* vue par défaut */ }
+const map = L.map('map', { zoomControl: false, maxZoom: 21, zoomSnap: 0.25 });
+let HOME = null; // limites de mon boisé, lues dans le fichier importé
+const goHome = () => HOME && map.fitBounds(HOME, { paddingTopLeft: [16, 70], paddingBottomRight: [76, 110] });
+map.setView(view?.c || [45.4, -73.7], view?.z || 10);
+const tiles = (url, attribution, maxNativeZoom) => L.tileLayer(url, { attribution, maxNativeZoom, maxZoom: 21, crossOrigin: 'anonymous' });
+const sat = tiles('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', 'Imagerie © Esri, Maxar, Earthstar Geographics', 18).addTo(map);
+const plan = tiles('https://tile.openstreetmap.org/{z}/{x}/{y}.png', '© OpenStreetMap', 19);
+L.control.layers({ 'Satellite': sat, 'Carte': plan }, null, { position: 'topright' }).addTo(map);
+L.control.scale({ imperial: false, position: 'topright' }).addTo(map);
+map.attributionControl.setPrefix('').addAttribution('Cadastre © Gouvernement du Québec');
+
+/* ---------- Lots du cadastre ---------- */
+const LOTS_URL = 'https://geo.environnement.gouv.qc.ca/donnees/rest/services/Reference/Cadastre_allege/MapServer/0/query';
+const CZ = 16, LOT_MIN_ZOOM = 14, LABEL_ZOOM = 17, LOT_MAX_AGE = 60 * 864e5;
+map.createPane('lots').style.zIndex = 350;
+map.getPane('lots').style.pointerEvents = 'none';
+const lotCanvas = L.canvas({ pane: 'lots', padding: 0.3 });
+const lotLayer = L.layerGroup().addTo(map), labelLayer = L.layerGroup().addTo(map);
+// Mes lots viennent d'un fichier importé et restent sur le téléphone, jamais dans le code.
+let MY_LOTS = new Set();
+const myLayer = L.layerGroup().addTo(map);
+const lots = new Map(), cells = new Map();
+let lotsOn = localStorage.getItem('lots') !== '0';
+
+const lng = (x, z) => x / 2 ** z * 360 - 180;
+const lat = (y, z) => Math.atan(Math.sinh(Math.PI * (1 - 2 * y / 2 ** z))) * 180 / Math.PI;
+const cellOf = p => {
+  const n = 2 ** CZ, r = p.lat * Math.PI / 180;
+  return [Math.floor((p.lng + 180) / 360 * n), Math.floor((1 - Math.asinh(Math.tan(r)) / Math.PI) / 2 * n)];
+};
+async function fetchCell(x, y) {
+  const out = [];
+  for (let offset = 0; ;) {
+    const q = new URLSearchParams({
+      where: '1=1', geometry: [lng(x, CZ), lat(y + 1, CZ), lng(x + 1, CZ), lat(y, CZ)].join(), geometryType: 'esriGeometryEnvelope',
+      inSR: 4326, outSR: 4326, spatialRel: 'esriSpatialRelIntersects', outFields: 'OBJECTID,NO_LOT', geometryPrecision: 6,
+      orderByFields: 'OBJECTID', resultOffset: offset, f: 'geojson'
+    });
+    const r = await fetch(LOTS_URL + '?' + q, { signal: AbortSignal.timeout(25000), credentials: 'omit' });
+    const j = await r.json();
+    if (!r.ok || !Array.isArray(j.features)) throw new Error('cadastre');
+    out.push(...j.features);
+    if (!(j.exceededTransferLimit || j.properties?.exceededTransferLimit) || !j.features.length) return out;
+    offset += j.features.length;
+  }
+}
+function addLots(features) {
+  for (const f of features) {
+    const id = f.properties.NO_LOT;
+    if (!f.geometry || lots.has(id)) continue;
+    const polys = f.geometry.type === 'Polygon' ? [f.geometry.coordinates] : f.geometry.coordinates;
+    const mine = MY_LOTS.has(id);
+    const layer = L.polygon(polys.map(p => p.map(r => r.map(c => [c[1], c[0]]))), {
+      renderer: lotCanvas, pane: 'lots', interactive: false, color: mine ? '#4dff9a' : '#ffd84d', weight: mine ? 4 : 1.6, opacity: .95, fill: mine, fillOpacity: .13
+    });
+    lots.set(id, { id, polys, layer, bounds: layer.getBounds() });
+    (mine ? myLayer : lotLayer).addLayer(layer);
+  }
+}
+async function loadCell(x, y) {
+  const k = x + '/' + y;
+  if (cells.has(k)) return;
+  cells.set(k, 'loading');
+  const saved = await get('lots', k).catch(() => null);
+  if (saved) addLots(saved.f);
+  if (!saved || Date.now() - saved.t > LOT_MAX_AGE) {
+    try {
+      const f = await fetchCell(x, y);
+      addLots(f);
+      put('lots', { t: Date.now(), f }, k).catch(() => {});
+    } catch {
+      if (!saved) { cells.delete(k); say('Lignes de lots non disponibles ici pour le moment.'); return; }
+    }
+  }
+  cells.set(k, 'ok');
+  drawLabels();
+}
+function refreshLots() {
+  const show = lotsOn && map.getZoom() >= LOT_MIN_ZOOM;
+  for (const l of [lotLayer, labelLayer]) show ? l.addTo(map) : l.remove();
+  lotsOn ? myLayer.addTo(map) : myLayer.remove();
+  if (!show) return;
+  const b = map.getBounds(), [x0, y0] = cellOf(b.getNorthWest()), [x1, y1] = cellOf(b.getSouthEast());
+  if ((x1 - x0 + 1) * (y1 - y0 + 1) <= 60) for (let x = x0; x <= x1; x++) for (let y = y0; y <= y1; y++) loadCell(x, y);
+  drawLabels();
+}
+// Mon boisé et les lots au pourtour sont chargés d'avance, pour marcher sans réseau.
+async function preloadHome() {
+  if (!HOME) return;
+  const [x0, y0] = cellOf({ lat: HOME[1][0], lng: HOME[0][1] }), [x1, y1] = cellOf({ lat: HOME[0][0], lng: HOME[1][1] });
+  for (let x = x0 - 1; x <= x1 + 1; x++) await Promise.all(Array.from({ length: y1 - y0 + 3 }, (_, i) => loadCell(x, y0 - 1 + i)));
+}
+function useMyLots(m) {
+  MY_LOTS = new Set(m.ids); HOME = m.bounds;
+  for (const l of [lotLayer, labelLayer, myLayer]) l.clearLayers();
+  lots.clear(); cells.clear();
+}
+function ringArea(r) { // m², signé
+  const k = Math.PI / 180 * 6371008.8, c = Math.cos(r[0][1] * Math.PI / 180);
+  let a = 0;
+  for (let i = 0; i < r.length - 1; i++) {
+    const x1 = (r[i][0] - r[0][0]) * k * c, y1 = (r[i][1] - r[0][1]) * k, x2 = (r[i + 1][0] - r[0][0]) * k * c, y2 = (r[i + 1][1] - r[0][1]) * k;
+    a += x1 * y2 - x2 * y1;
+  }
+  return a / 2;
+}
+const lotArea = l => l.polys.reduce((s, p) => s + p.reduce((t, r, i) => t + (i ? -1 : 1) * Math.abs(ringArea(r)), 0), 0);
+const inRing = (p, r) => {
+  let c = false;
+  for (let i = 0, j = r.length - 1; i < r.length; j = i++)
+    if ((r[i][1] > p.lat) !== (r[j][1] > p.lat) && p.lng < (r[j][0] - r[i][0]) * (p.lat - r[i][1]) / (r[j][1] - r[i][1]) + r[i][0]) c = !c;
+  return c;
+};
+const inLot = (p, l) => l.bounds.contains(p) && l.polys.some(q => inRing(p, q[0]) && !q.slice(1).some(h => inRing(p, h)));
+const lotAt = p => [...lots.values()].filter(l => inLot(p, l)).sort((a, b) => lotArea(a) - lotArea(b))[0];
+function center(l) {
+  const r = l.polys.map(p => p[0]).sort((a, b) => Math.abs(ringArea(b)) - Math.abs(ringArea(a)))[0], o = r[0];
+  let a = 0, x = 0, y = 0;
+  for (let i = 0; i < r.length - 1; i++) {
+    const ax = r[i][0] - o[0], ay = r[i][1] - o[1], bx = r[i + 1][0] - o[0], by = r[i + 1][1] - o[1], w = ax * by - bx * ay;
+    a += w; x += (ax + bx) * w; y += (ay + by) * w;
+  }
+  return a ? [o[1] + y / (3 * a), o[0] + x / (3 * a)] : l.bounds.getCenter();
+}
+function drawLabels() {
+  labelLayer.clearLayers();
+  if (!lotsOn || map.getZoom() < LABEL_ZOOM) return;
+  const b = map.getBounds();
+  for (const l of lots.values()) {
+    if (!b.intersects(l.bounds)) continue;
+    const w = map.latLngToContainerPoint(l.bounds.getSouthEast()).x - map.latLngToContainerPoint(l.bounds.getNorthWest()).x;
+    if (w < 55) continue;
+    L.marker(l.c ||= center(l), { interactive: false, keyboard: false, icon: L.divIcon({ className: 'lot', html: l.id.replace(/[<&]/g, ''), iconSize: [80, 14] }) }).addTo(labelLayer);
+  }
+}
+function paintLotsBtn() { $('lotsBtn').classList.toggle('on', lotsOn); $('lotsBtn').setAttribute('aria-pressed', lotsOn); }
+$('lotsBtn').onclick = () => {
+  lotsOn = !lotsOn; localStorage.setItem('lots', lotsOn ? '1' : '0'); paintLotsBtn(); refreshLots();
+  if (lotsOn && map.getZoom() < LOT_MIN_ZOOM) say('Rapproche la carte pour voir les lots.');
+};
+map.on('moveend', () => {
+  const c = map.getCenter();
+  localStorage.setItem('view', JSON.stringify({ c: [c.lat, c.lng], z: map.getZoom() }));
+  refreshLots();
+});
+
+/* ---------- Position GPS ---------- */
+let pos = null, watch = null, follow = false, dot, halo;
+function setFollow(v) { follow = v; $('locBtn').classList.toggle('on', v); $('locBtn').setAttribute('aria-pressed', v); }
+function startGps() {
+  if (!navigator.geolocation) return say('Ce navigateur ne donne pas accès au GPS.', 0);
+  if (watch !== null) navigator.geolocation.clearWatch(watch);
+  watch = navigator.geolocation.watchPosition(onFix, e => {
+    say(e.code === 1 ? 'Position refusée. Autorise la localisation pour cette app dans les réglages du téléphone.' : 'Signal GPS introuvable. Nouvel essai en cours.', e.code === 1 ? 0 : 5000);
+    if (e.code === 1) { watch = null; setFollow(false); }
+  }, { enableHighAccuracy: true, maximumAge: 1000, timeout: 20000 });
+}
+function onFix(g) {
+  const first = !pos;
+  pos = { lat: g.coords.latitude, lng: g.coords.longitude, acc: g.coords.accuracy, alt: g.coords.altitude, t: g.timestamp };
+  if (first) {
+    halo = L.circle(pos, { radius: pos.acc, weight: 1, color: '#1a73e8', fillOpacity: .12, interactive: false }).addTo(map);
+    dot = L.circleMarker(pos, { radius: 8, color: '#fff', weight: 3, fillColor: '#1a73e8', fillOpacity: 1, interactive: false }).addTo(map);
+  }
+  halo.setLatLng(pos).setRadius(pos.acc); dot.setLatLng(pos).bringToFront();
+  if (follow) map.setView(pos, first ? Math.max(map.getZoom(), 17) : map.getZoom());
+  if (rec) track();
+}
+$('locBtn').onclick = () => {
+  setFollow(true);
+  if (pos) map.setView(pos, Math.max(map.getZoom(), 17)); else say('Recherche de ta position…');
+  startGps();
+};
+$('homeBtn').onclick = () => {
+  if (!HOME) return say('Importe d’abord ton fichier de lots : bouton liste, puis Importer.', 8000);
+  setFollow(false); goHome();
+};
+map.on('dragstart', () => setFollow(false));
+
+/* ---------- Enregistrement d'une marche ---------- */
+const MAX_ACC = 35, MIN_STEP = 4, GAP = 60000;
+const trailStyle = { color: '#ff6a2b', weight: 5, opacity: .9 }, recStyle = { color: '#e0208a', weight: 6, opacity: .95 };
+const pts = segs => segs.map(s => s.map(p => [p[0], p[1]]));
+const length = segs => segs.reduce((d, s) => d + s.reduce((e, p, i) => i ? e + map.distance([p[0], p[1]], [s[i - 1][0], s[i - 1][1]]) : 0, 0), 0);
+let rec = null, recLine, lastGood = 0, wake = null;
+
+function track() {
+  if (pos.acc > MAX_ACC || pos.t < rec.start - 5000) return showStats();
+  const p = [+pos.lat.toFixed(6), +pos.lng.toFixed(6), pos.t, pos.alt == null ? null : Math.round(pos.alt)];
+  // Un long silence du GPS coupe la ligne au lieu d'inventer un tracé droit.
+  if (!rec.segs.length || (lastGood && pos.t - lastGood > GAP)) rec.segs.push([]);
+  lastGood = pos.t;
+  const s = rec.segs.at(-1), q = s.at(-1);
+  if (!q || map.distance([q[0], q[1]], p.slice(0, 2)) >= Math.max(MIN_STEP, pos.acc * .4)) {
+    s.push(p); recLine.setLatLngs(pts(rec.segs)); put('kv', rec, 'rec').catch(saveFail);
+  }
+  showStats();
+}
+function showStats() {
+  if (!rec) return;
+  const weak = !pos ? 'En attente du GPS' : pos.acc > MAX_ACC ? `Signal faible (±${Math.round(pos.acc)} m), tracé en attente` : `Précision ±${Math.round(pos.acc)} m`;
+  const small = document.createElement('small'); small.textContent = weak;
+  $('stats').replaceChildren(`${km(length(rec.segs))} · ${dur(Date.now() - rec.start)}`, small);
+}
+setInterval(showStats, 1000);
+async function keepAwake() {
+  if (!rec || document.visibilityState !== 'visible' || (wake && !wake.released)) return;
+  try { wake = await navigator.wakeLock.request('screen'); } catch { wake = null; }
+}
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') { keepAwake(); if (rec) startGps(); } });
+function beginRec(r) {
+  rec = r; lastGood = r.segs.at(-1)?.at(-1)?.[2] || 0;
+  recLine = L.polyline(pts(r.segs), { ...recStyle, interactive: false }).addTo(map);
+  $('recBtn').textContent = 'Terminer la marche'; $('recBtn').classList.add('live'); $('stats').hidden = false;
+  setFollow(true); startGps(); keepAwake(); showStats();
+}
+$('recBtn').onclick = async () => {
+  if (!rec) {
+    const r = { id: crypto.randomUUID(), start: Date.now(), segs: [] };
+    beginRec(r);
+    put('kv', r, 'rec').catch(saveFail);
+    navigator.storage?.persist?.();
+    return say('Garde l’app ouverte et l’écran allumé pendant la marche.', 7000);
+  }
+  const r = rec, segs = r.segs.filter(s => s.length > 1);
+  const t = { id: r.id, name: 'Marche du ' + when(r.start), start: r.start, end: Date.now(), segs };
+  if (segs.length) { try { await put('trails', t); } catch { return saveFail(); } }
+  rec = null; recLine.remove(); wake?.release?.(); wake = null;
+  $('recBtn').textContent = 'Démarrer la marche'; $('recBtn').classList.remove('live'); $('stats').hidden = true;
+  await del('kv', 'rec').catch(() => {});
+  if (!segs.length) return say('Marche trop courte : aucun tracé enregistré.');
+  addTrail(t); openTrail(t);
+};
+
+/* ---------- Sentiers ---------- */
+const trails = new Map();
+function addTrail(t) {
+  trails.get(t.id)?.line.remove();
+  const line = L.polyline(pts(t.segs), trailStyle).addTo(map);
+  line.on('click', e => { L.DomEvent.stopPropagation(e); openTrail(t); });
+  trails.set(t.id, { t, line });
+}
+function openTrail(t) {
+  $('listDlg').close(); $('calDlg').close();
+  $('trailName').value = t.name;
+  $('trailInfo').textContent = `${km(length(t.segs))} · ${dur(t.end - t.start)} · ${when(t.start)}`;
+  $('trailForm').onsubmit = async e => {
+    e.preventDefault(); t.name = $('trailName').value.trim() || t.name;
+    await put('trails', t).catch(saveFail); $('trailDlg').close();
+  };
+  $('trailGpx').onclick = () => {
+    const x = s => s.replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
+    const body = t.segs.map(s => '<trkseg>' + s.map(p => `<trkpt lat="${p[0]}" lon="${p[1]}">${p[3] == null ? '' : `<ele>${p[3]}</ele>`}<time>${new Date(p[2]).toISOString()}</time></trkpt>`).join('') + '</trkseg>').join('');
+    share(`<?xml version="1.0" encoding="UTF-8"?>\n<gpx version="1.1" creator="Boise Mercier" xmlns="http://www.topografix.com/GPX/1/1"><trk><name>${x(t.name)}</name>${body}</trk></gpx>`, 'sentier.gpx', 'application/gpx+xml');
+  };
+  armDelete($('trailDel'), async () => {
+    await del('trails', t.id); trails.get(t.id).line.remove(); trails.delete(t.id); $('trailDlg').close();
+  });
+  $('trailDlg').showModal();
+}
+
+/* ---------- Notes ---------- */
+const BASE_TYPES = [['🚧', 'Voie obstruée'], ['🌳', 'Arbre tombé'], ['💧', 'Marécage'], ['🧹', 'Nettoyage à faire'], ['⚠️', 'Danger'], ['🦌', 'Faune'], ['📍', 'Point d’intérêt']];
+let myTypes = [];
+const notes = new Map();
+let draft = null;
+function addNote(n) {
+  notes.get(n.id)?.mk.remove();
+  const el = document.createElement('div'); el.textContent = n.icon;
+  const mk = L.marker([n.lat, n.lng], { title: n.type, icon: L.divIcon({ className: 'pin' + (n.done ? ' done' : ''), html: el, iconSize: [38, 38] }) }).addTo(map);
+  mk.on('click', () => openNote(n));
+  notes.set(n.id, { n, mk });
+}
+function drawTypes() {
+  $('types').replaceChildren(...[...BASE_TYPES, ...myTypes].map(([icon, name]) => {
+    const b = document.createElement('button'), s = document.createElement('span');
+    b.type = 'button'; s.textContent = icon; b.append(s, name);
+    b.setAttribute('aria-pressed', draft.type === name);
+    b.onclick = () => { draft.icon = icon; draft.type = name; drawTypes(); };
+    return b;
+  }), (() => {
+    const b = document.createElement('button'), s = document.createElement('span');
+    b.type = 'button'; s.textContent = '＋'; b.append(s, 'Autre type');
+    b.onclick = () => { $('newType').hidden = false; $('ntName').focus(); };
+    return b;
+  })());
+}
+$('ntAdd').onclick = async () => {
+  const name = $('ntName').value.trim(), icon = $('ntIcon').value.trim() || '📌';
+  if (!name) return $('ntName').focus();
+  if (![...BASE_TYPES, ...myTypes].some(t => t[1] === name)) { myTypes.push([icon, name]); await put('kv', myTypes, 'types').catch(saveFail); }
+  draft.icon = icon; draft.type = name; $('ntName').value = ''; $('newType').hidden = true; drawTypes();
+};
+function openNote(n, where) {
+  const old = notes.has(n.id);
+  draft = { ...n }; $('listDlg').close(); $('calDlg').close(); hidePlace();
+  $('noteTitle').textContent = old ? 'Note' : 'Nouvelle note';
+  $('noteWhere').textContent = old ? when(n.t) : where;
+  $('noteText').value = n.text; $('newType').hidden = true; $('noteMore').hidden = !old;
+  $('noteDone').textContent = n.done ? 'Rouvrir' : 'Marquer comme réglé';
+  $('noteDone').onclick = () => { draft.done = !draft.done; saveNote(); };
+  armDelete($('noteDel'), async () => { await del('notes', n.id); notes.get(n.id).mk.remove(); notes.delete(n.id); $('noteDlg').close(); });
+  drawTypes(); $('noteDlg').showModal();
+}
+async function saveNote() {
+  draft.text = $('noteText').value.trim();
+  try { await put('notes', draft); } catch { return saveFail(); }
+  addNote(draft); $('noteDlg').close();
+}
+$('noteForm').onsubmit = e => { e.preventDefault(); saveNote(); };
+const newNote = (p, where) => openNote({ id: crypto.randomUUID(), lat: p.lat, lng: p.lng, t: Date.now(), icon: BASE_TYPES[0][0], type: BASE_TYPES[0][1], text: '', done: false }, where);
+$('noteBtn').onclick = () => {
+  if (pos && Date.now() - pos.t < 30000) newNote(pos, `À ta position (±${Math.round(pos.acc)} m)`);
+  else newNote(map.getCenter(), 'Au centre de la carte, faute de position GPS récente');
+};
+
+/* ---------- Toucher la carte : numéro de lot ---------- */
+let spot = null;
+function hidePlace() { $('place').hidden = true; spot?.remove(); spot = null; }
+map.on('click', e => {
+  hidePlace();
+  const l = lotsOn && lotAt(e.latlng), a = l && lotArea(l);
+  spot = L.circleMarker(e.latlng, { radius: 6, color: '#fff', weight: 2, fillColor: '#24583a', fillOpacity: 1, interactive: false }).addTo(map);
+  $('placeText').textContent = l ? `${MY_LOTS.has(l.id) ? 'Mon lot' : 'Lot'} ${l.id} · environ ${a >= 10000 ? (a / 10000).toFixed(2).replace('.', ',') + ' ha' : Math.round(a) + ' m²'}` : 'Point choisi';
+  $('placeNote').onclick = () => newNote(e.latlng, l ? `Lot ${l.id}` : 'Au point choisi');
+  $('place').hidden = false;
+});
+$('placeClose').onclick = hidePlace;
+
+/* ---------- Liste et copie de sécurité ---------- */
+function item(icon, title, sub, onclick) {
+  const b = document.createElement('button'), i = document.createElement('span'), d = document.createElement('span'), t = document.createElement('b'), s = document.createElement('small');
+  i.className = 'ic'; i.textContent = icon; t.textContent = title; s.textContent = sub; d.append(t, s); b.append(i, d); b.onclick = onclick;
+  return b;
+}
+const trailItem = ({ t, line }) => item('🥾', t.name, `${km(length(t.segs))} · ${dur(t.end - t.start)}`, () => { setFollow(false); map.fitBounds(line.getBounds(), { padding: [50, 90], maxZoom: 18 }); openTrail(t); });
+const noteItem = ({ n }) => item(n.icon, n.type + (n.done ? ' (réglé)' : ''), n.text || when(n.t), () => { setFollow(false); map.setView([n.lat, n.lng], 18); openNote(n); });
+const empty = text => Object.assign(document.createElement('p'), { textContent: text });
+$('listBtn').onclick = () => {
+  const ts = [...trails.values()].sort((a, b) => b.t.start - a.t.start), ns = [...notes.values()].sort((a, b) => a.n.done - b.n.done || b.n.t - a.n.t);
+  $('trailList').replaceChildren(...ts.length ? ts.map(trailItem) : [empty('Aucun sentier. Appuie sur « Démarrer la marche » pour tracer le premier.')]);
+  $('noteList').replaceChildren(...ns.length ? ns.map(noteItem) : [empty('Aucune note pour le moment.')]);
+  $('listDlg').showModal();
+};
+
+/* ---------- Calendrier ---------- */
+const dayKey = t => new Date(t).toLocaleDateString('fr-CA');
+let month, day;
+function drawCal() {
+  const walks = Map.groupBy ? Map.groupBy([...trails.values()], x => dayKey(x.t.start)) : [...trails.values()].reduce((m, x) => { const k = dayKey(x.t.start); return m.set(k, [...m.get(k) || [], x]); }, new Map());
+  const noted = new Set([...notes.values()].map(x => dayKey(x.n.t)));
+  $('calMonth').textContent = month.toLocaleDateString('fr-CA', { month: 'long', year: 'numeric' });
+  const y = month.getFullYear(), m = month.getMonth(), cells = [];
+  for (const d of ['D', 'L', 'M', 'M', 'J', 'V', 'S']) cells.push(Object.assign(document.createElement('span'), { textContent: d }));
+  for (let i = 0; i < month.getDay(); i++) cells.push(document.createElement('i'));
+  for (let d = 1; d <= new Date(y, m + 1, 0).getDate(); d++) {
+    const date = new Date(y, m, d), k = dayKey(date), b = document.createElement('button'), c = walks.get(k)?.length || 0;
+    b.textContent = d; b.classList.toggle('walk', c > 0); b.classList.toggle('noted', noted.has(k)); b.classList.toggle('today', k === dayKey(Date.now()));
+    b.setAttribute('aria-pressed', k === day);
+    b.setAttribute('aria-label', date.toLocaleDateString('fr-CA', { dateStyle: 'long' }) + (c ? `, ${c} marche${c > 1 ? 's' : ''}` : '') + (noted.has(k) ? ', avec notes' : ''));
+    b.onclick = () => { day = k; drawCal(); };
+    cells.push(b);
+  }
+  $('calGrid').replaceChildren(...cells);
+  const ts = (walks.get(day) || []).sort((a, b) => a.t.start - b.t.start), ns = [...notes.values()].filter(x => dayKey(x.n.t) === day);
+  const [dy, dm, dd] = day.split('-').map(Number);
+  $('calDay').textContent = new Date(dy, dm - 1, dd).toLocaleDateString('fr-CA', { weekday: 'long', day: 'numeric', month: 'long' })
+    + (ts.length ? ` · ${km(ts.reduce((s, x) => s + length(x.t.segs), 0))} au total` : '');
+  $('calItems').replaceChildren(...ts.map(trailItem), ...ns.map(noteItem));
+  if (!ts.length && !ns.length) $('calItems').append(empty('Aucune marche ni note ce jour-là.'));
+}
+const moveMonth = n => { month = new Date(month.getFullYear(), month.getMonth() + n, 1); drawCal(); };
+$('calPrev').onclick = () => moveMonth(-1);
+$('calNext').onclick = () => moveMonth(1);
+$('calBtn').onclick = () => { const d = new Date(); month = new Date(d.getFullYear(), d.getMonth(), 1); day = dayKey(d); drawCal(); $('calDlg').showModal(); };
+
+/* ---------- Partage et copie ---------- */
+async function share(text, name, type) {
+  const f = new File([text], name, { type });
+  if (matchMedia('(pointer:coarse)').matches && navigator.canShare?.({ files: [f] })) {
+    try { return await navigator.share({ files: [f] }); } catch (e) { if (e.name === 'AbortError') return; }
+  }
+  const a = document.createElement('a'); a.href = URL.createObjectURL(f); a.download = name; a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+}
+$('bkOut').onclick = () => share(JSON.stringify({ app: 'boise-mercier', v: 1, trails: [...trails.values()].map(x => x.t), notes: [...notes.values()].map(x => x.n), types: myTypes, myLots: HOME ? { ids: [...MY_LOTS], bounds: HOME } : undefined }), `boise-mercier-${new Date().toLocaleDateString('fr-CA')}.json`, 'application/json');
+$('bkIn').onclick = () => $('bkFile').click();
+$('bkFile').onchange = async e => {
+  const file = e.target.files[0]; e.target.value = '';
+  if (!file) return;
+  $('listDlg').close();
+  try {
+    const j = JSON.parse(await file.text());
+    if (j.app !== 'boise-mercier') throw 0;
+    for (const t of j.trails) { await put('trails', t); addTrail(t); }
+    for (const n of j.notes) { await put('notes', n); addNote(n); }
+    for (const t of j.types) if (!myTypes.some(m => m[1] === t[1])) myTypes.push(t);
+    await put('kv', myTypes, 'types');
+    if (j.myLots) { await put('kv', j.myLots, 'myLots'); useMyLots(j.myLots); setFollow(false); goHome(); refreshLots(); preloadHome(); }
+    say(`Importé : ${j.trails.length} sentier(s), ${j.notes.length} note(s)${j.myLots ? `, ${j.myLots.ids.length} lots` : ''}.`);
+  } catch { say('Ce fichier n’est pas une copie valide de l’app.'); }
+};
+
+/* ---------- Démarrage ---------- */
+(async () => {
+  paintLotsBtn();
+  try {
+    const m = await get('kv', 'myLots');
+    if (m) { useMyLots(m); if (!view) goHome(); }
+    refreshLots();
+    myTypes = await get('kv', 'types') || [];
+    (await all('trails')).forEach(addTrail);
+    (await all('notes')).forEach(addNote);
+    const r = await get('kv', 'rec');
+    if (r && !rec) { beginRec(r); say('Ta marche en cours a été reprise.'); }
+  } catch { saveFail(); }
+  if (!rec) startGps();
+  preloadHome();
+  if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
+})();
