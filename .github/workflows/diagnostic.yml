@@ -1,9 +1,0 @@
-name: Diagnostic machines
-on: { push: { branches: [ios-app], paths: [".github/workflows/diagnostic.yml"] } }
-permissions: { contents: read }
-jobs:
-  essai:
-    strategy: { fail-fast: false, matrix: { os: [ubuntu-latest, macos-latest, macos-15, macos-26, macos-15-intel] } }
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 3
-    steps: [{ run: "uname -m; (sw_vers; xcodebuild -version) 2>/dev/null || true" }]

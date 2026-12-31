@@ -1,0 +1,12 @@
+name: Test de l'alerte
+on: { push: { branches: [ios-app], paths: ["ios/Sources/GeoFence.swift", "ios/Tests/main.swift", ".github/workflows/alerte.yml"] } }
+permissions: { contents: read }
+jobs:
+  alerte:
+    runs-on: ubuntu-latest
+    container: swift:6.0
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - run: swiftc -swift-version 5 ios/Sources/GeoFence.swift ios/Tests/main.swift -o /tmp/tests && /tmp/tests
+      - run: for f in ios/Sources/*.swift; do swiftc -frontend -parse "$f" && echo "syntaxe ok $f"; done
